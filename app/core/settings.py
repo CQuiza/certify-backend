@@ -161,6 +161,31 @@ class Settings(BaseSettings):
     rabbitmq_url: str = Field(
         default="amqp://user:pass@host:5672//", alias="RABBITMQ_URL"
     )
+    #: Si es true, /health/ready falla cuando RabbitMQ no responde.
+    rabbitmq_required: bool = Field(default=False, alias="RABBITMQ_REQUIRED")
+
+    # Valkey / Redis compartido (rate limiting, caché, locks y revocación JWT).
+    # El servicio es compartido por varios proyectos: REDIS_PREFIX namespacea
+    # todas las claves con el nombre del proyecto.
+    redis_url: str = Field(default="", alias="REDIS_URL")
+    redis_prefix: str = Field(default="formativa", alias="REDIS_PREFIX")
+    redis_required: bool = Field(default=False, alias="REDIS_REQUIRED")
+    redis_max_connections: int = Field(default=20, alias="REDIS_MAX_CONNECTIONS")
+    redis_socket_timeout: float = Field(default=1.5, alias="REDIS_SOCKET_TIMEOUT")
+    #: Proxies de confianza (IP o CIDR) para leer X-Forwarded-For con seguridad.
+    trusted_proxies: list[str] = Field(default_factory=list, alias="TRUSTED_PROXIES")
+
+    # TTL de caché (segundos). 0 desactiva la caché correspondiente.
+    cache_ttl_auth: int = Field(default=45, alias="CACHE_TTL_AUTH")
+    cache_ttl_tenant: int = Field(default=300, alias="CACHE_TTL_TENANT")
+    cache_ttl_tenant_active: int = Field(default=60, alias="CACHE_TTL_TENANT_ACTIVE")
+    cache_ttl_settings: int = Field(default=300, alias="CACHE_TTL_SETTINGS")
+    cache_ttl_catalog: int = Field(default=120, alias="CACHE_TTL_CATALOG")
+    cache_ttl_stats: int = Field(default=45, alias="CACHE_TTL_STATS")
+    cache_ttl_report: int = Field(default=300, alias="CACHE_TTL_REPORT")
+    cache_ttl_public: int = Field(default=300, alias="CACHE_TTL_PUBLIC")
+    cache_ttl_negative: int = Field(default=30, alias="CACHE_TTL_NEGATIVE")
+    cache_ttl_monitoring: int = Field(default=10, alias="CACHE_TTL_MONITORING")
 
     # Multitenancy
     root_domain: str = Field(default="", alias="ROOT_DOMAIN")
@@ -197,6 +222,20 @@ class Settings(BaseSettings):
     def parse_allowed_hosts(cls, v: object) -> object:
         if v is None or v == "":
             return ["localhost", "127.0.0.1"]
+        if isinstance(v, str):
+            s = v.strip()
+            if s.startswith("["):
+                import json
+
+                return json.loads(s)
+            return [p.strip() for p in s.split(",") if p.strip()]
+        return v
+
+    @field_validator("trusted_proxies", mode="before")
+    @classmethod
+    def parse_trusted_proxies(cls, v: object) -> object:
+        if v is None or v == "":
+            return []
         if isinstance(v, str):
             s = v.strip()
             if s.startswith("["):

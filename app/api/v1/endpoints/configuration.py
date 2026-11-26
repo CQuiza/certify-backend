@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.dependencies import get_current_user
 from app.core.database import get_db, get_db_public
 from app.core.http_headers import content_disposition
-from app.core.rate_limit import limiter
+from app.core.rate_limit import rate_limit
 from app.core.settings import get_settings
 from app.models.enums import EmailTemplateKind
 from app.models.user import User
@@ -214,8 +214,11 @@ async def update_payments_settings(
     )
 
 
-@router.post("/email/test", status_code=status.HTTP_200_OK)
-@limiter.limit("5/minute")
+@router.post(
+    "/email/test",
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(rate_limit("configuration.email_test", 5, 60))],
+)
 async def send_test_email_endpoint(
     request: Request,
     body: TestEmailRequest,

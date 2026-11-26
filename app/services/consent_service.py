@@ -8,6 +8,7 @@ from fastapi import Request
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth_cache import invalidate_identity
 from app.core.legal import EULA_DOCUMENT, EULA_VERSION
 from app.models.user import User
 from app.models.user_consent import UserConsent
@@ -46,7 +47,7 @@ async def record_eula(
     ip, user_agent = _request_meta(request)
     try:
         async with db.begin_nested():
-            return await user_consent_repository.create(
+            consent = await user_consent_repository.create(
                 db,
                 tenant_id=user.tenant_id,
                 user_id=user.id,
@@ -55,6 +56,8 @@ async def record_eula(
                 ip=ip,
                 user_agent=user_agent,
             )
+        await invalidate_identity(user.id)
+        return consent
     except IntegrityError:
         existing = await current_eula(db, user.id)
         if existing is not None:

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Any
 
 import httpx
 
 from app.core.settings import get_settings
+from app.core.valkey import build_key, get_valkey
 
 logger = logging.getLogger(__name__)
 
@@ -29,13 +31,30 @@ async def verify_token(token: str | None, action: str = "register") -> bool:
     if not token or not token.strip():
         return False
 
+    token_value = token.strip()
+
+    # Los tokens de Turnstile son de un solo uso. Valkey evita reutilizarlos
+    # (replay) entre registro, login y búsqueda pública.
+    client = get_valkey()
+    if client is not None:
+        digest = hashlib.sha256(token_value.encode()).hexdigest()
+        try:
+            fresh = await client.set(
+                build_key("captcha", "turnstile", digest), "1", nx=True, ex=300
+            )
+        except Exception:  # noqa: BLE001 — si Valkey falla, decide Cloudflare
+            fresh = True
+        if not fresh:
+            logger.warning("Turnstile: token reutilizado")
+            return False
+
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS) as client:
-            response = await client.post(
+        async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS) as client_http:
+            response = await client_http.post(
                 _VERIFY_URL,
                 data={
                     "secret": secret,
-                    "response": token.strip(),
+                    "response": token_value,
                 },
             )
             response.raise_for_status()

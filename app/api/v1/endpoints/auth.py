@@ -14,11 +14,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.dependencies import get_current_user
 from app.core.database import get_db_public, get_db_unscoped, set_rls_context
 from app.core.legal import EULA_DOCUMENT, EULA_VERSION
-from app.core.rate_limit import limiter
+from app.core.rate_limit import client_ip, rate_limit
 from app.core.security import (
     CSRF_COOKIE_NAME,
     REFRESH_COOKIE_NAME,
     create_access_token,
+    decode_token,
     generate_csrf_token,
     get_password_hash,
     is_adult,
@@ -26,13 +27,14 @@ from app.core.security import (
 )
 from app.core.settings import get_settings
 from app.core.tenant import make_tenant_token, reset_tenant_context
+from app.core.token_guard import deny_token
 from app.models.user import User
 from app.repositories.user_repository import user_repository
 from app.schemas.legal import ConsentAccepted
 from app.schemas.token import Token
 from app.schemas.user import MeResponse
 from app.services import consent_service, refresh_session_service, turnstile_service
-from app.services.user_service import user_service
+from app.services.user_service import LoginThrottled, user_service
 
 router = APIRouter(tags=["auth"])
 
@@ -41,6 +43,18 @@ logger = logging.getLogger(__name__)
 REGISTRATION_FAILED_DETAIL = (
     "No pudimos completar el registro. Intenta de nuevo o inicia sesión."
 )
+
+
+def _cookie_domain(settings) -> str | None:
+    """Dominio de cookie solo si es un dominio válido (con punto).
+
+    Los navegadores y ``http.cookiejar`` rechazan ``Domain=testserver`` (un
+    único label), lo que rompe el flujo en local/pruebas.
+    """
+    domain = settings.cookie_domain
+    if not domain or "." not in domain:
+        return None
+    return domain
 
 
 def _set_access_cookie(response: Response, token: str, settings) -> None:
@@ -52,7 +66,7 @@ def _set_access_cookie(response: Response, token: str, settings) -> None:
         samesite="lax",
         max_age=settings.access_token_expire_minutes * 60,
         path="/api/v1",
-        domain=settings.cookie_domain,
+        domain=_cookie_domain(settings),
     )
 
 
@@ -65,7 +79,7 @@ def _set_refresh_cookie(response: Response, token: str, settings) -> None:
         samesite="lax",
         max_age=refresh_session_service.REFRESH_DAYS * 24 * 3600,
         path="/api/v1/auth",
-        domain=settings.cookie_domain,
+        domain=_cookie_domain(settings),
     )
 
 
@@ -79,7 +93,7 @@ def _set_csrf_cookie(response: Response, settings, token: str) -> None:
         samesite="lax",
         max_age=settings.access_token_expire_minutes * 60,
         path="/",
-        domain=settings.cookie_domain,
+        domain=_cookie_domain(settings),
     )
 
 
@@ -88,24 +102,24 @@ def _clear_auth_cookies(response: Response, settings) -> None:
         key="access_token",
         httponly=True,
         path="/api/v1",
-        domain=settings.cookie_domain,
+        domain=_cookie_domain(settings),
     )
     response.delete_cookie(
         key=REFRESH_COOKIE_NAME,
         httponly=True,
         path="/api/v1/auth",
-        domain=settings.cookie_domain,
+        domain=_cookie_domain(settings),
     )
     response.delete_cookie(
         key=CSRF_COOKIE_NAME,
         path="/",
-        domain=settings.cookie_domain,
+        domain=_cookie_domain(settings),
     )
     response.delete_cookie(
         key="acting_tenant",
         httponly=True,
         path="/api/v1",
-        domain=settings.cookie_domain,
+        domain=_cookie_domain(settings),
     )
 
 
@@ -123,9 +137,15 @@ class RegisterRequest(BaseModel):
     turnstile_token: str | None = Field(default=None, max_length=2048)
 
 
-@router.post("/auth/register", status_code=status.HTTP_201_CREATED, response_model=Token)
-@limiter.limit("3/minute")
-@limiter.limit("10/hour")
+@router.post(
+    "/auth/register",
+    status_code=status.HTTP_201_CREATED,
+    response_model=Token,
+    dependencies=[
+        Depends(rate_limit("auth.register", 3, 60, per_user=False)),
+        Depends(rate_limit("auth.register.hourly", 10, 3600, per_user=False)),
+    ],
+)
 async def register_student(
     request: Request,
     response: Response,
@@ -210,8 +230,12 @@ async def register_student(
     return Token(access_token=access_token)
 
 
-@router.post("/auth/token", response_model=Token, summary="Obtener token OAuth2")
-@limiter.limit("10/minute")
+@router.post(
+    "/auth/token",
+    response_model=Token,
+    summary="Obtener token OAuth2",
+    dependencies=[Depends(rate_limit("auth.login", 10, 60, per_user=False))],
+)
 async def login(
     request: Request,
     response: Response,
@@ -228,8 +252,18 @@ async def login(
         )
 
     user: User | None
+    ip = client_ip(request)
     try:
-        user = await user_service.authenticate(db, form.username, form.password)
+        user = await user_service.authenticate(
+            db, form.username, form.password, ip=ip
+        )
+    except LoginThrottled as e:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(e),
+            headers={"Retry-After": "900"},
+        ) from e
     except PermissionError as e:
         await db.commit()
         raise HTTPException(
@@ -257,8 +291,11 @@ async def login(
     return Token(access_token=access_token)
 
 
-@router.post("/auth/refresh", summary="Rotar access token con refresh token")
-@limiter.limit("5/minute")
+@router.post(
+    "/auth/refresh",
+    summary="Rotar access token con refresh token",
+    dependencies=[Depends(rate_limit("auth.refresh", 5, 60, per_user=False))],
+)
 async def refresh_access_token(
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db_unscoped)],
@@ -343,7 +380,11 @@ async def refresh_access_token(
     return resp
 
 
-@router.post("/auth/logout", summary="Invalidar refresh token")
+@router.post(
+    "/auth/logout",
+    summary="Invalidar refresh token y access token",
+    dependencies=[Depends(rate_limit("auth.logout", 20, 60))],
+)
 async def logout(
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db_unscoped)],
@@ -353,6 +394,20 @@ async def logout(
         session = await refresh_session_service.get_by_token(db, token)
         if session is not None:
             await refresh_session_service.revoke_session(db, session, reason="logout")
+
+    # Invalida también el access token en curso (el JWT sigue siendo válido
+    # hasta 30 minutos si no se marca en Valkey).
+    auth_header = request.headers.get("Authorization", "")
+    access = (
+        auth_header[7:].strip()
+        if auth_header.lower().startswith("bearer ")
+        else request.cookies.get("access_token")
+    )
+    if access:
+        try:
+            await deny_token(decode_token(access))
+        except Exception:  # noqa: BLE001 — un token ilegible no impide cerrar sesión
+            pass
 
     settings = get_settings()
     resp = JSONResponse(content={"message": "Sesión cerrada"})

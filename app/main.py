@@ -9,12 +9,10 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from slowapi import _rate_limit_exceeded_handler
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from app.core.rate_limit import limiter
 from app.core.security import CSRF_COOKIE_NAME, verify_csrf_token
 from app.core.sentry import init_sentry
 from app.core.tenant import TenantContextRequired
@@ -23,6 +21,7 @@ from app.core.database import AsyncSessionLocal, Base, engine
 from app.core.logging_config import configure_logging, request_id_var
 from app.core.security import get_password_hash
 from app.core.settings import get_settings
+from app.core.valkey import close_valkey, ping_valkey
 from app.api.v1.router import ROUTERS as endpoint_routers
 from app.models import (  # noqa: F401 — registra metadatos
     Certificate,
@@ -231,6 +230,14 @@ def _validate_production_settings() -> None:
             "TURNSTILE_SECRET_KEY es obligatorio para registro, login y búsqueda pública"
         )
 
+    if not (getattr(settings, "redis_prefix", "formativa") or "").strip():
+        errors.append("REDIS_PREFIX debe definirse (p. ej. formativa)")
+
+    if getattr(settings, "redis_required", False) and not (
+        getattr(settings, "redis_url", "") or ""
+    ).strip():
+        errors.append("REDIS_URL es obligatorio cuando REDIS_REQUIRED=true")
+
     if errors:
         raise RuntimeError("Configuración de producción inválida:\n- " + "\n- ".join(errors))
 
@@ -258,9 +265,34 @@ async def _validate_database_rls_role() -> None:
         )
 
 
+async def _init_valkey() -> None:
+    """Comprueba Valkey al arrancar (obligatorio solo con REDIS_REQUIRED=true)."""
+    settings = get_settings()
+    if not (settings.redis_url or "").strip():
+        if settings.redis_required:
+            raise RuntimeError(
+                "REDIS_URL es obligatorio cuando REDIS_REQUIRED=true"
+            )
+        logger.info("Valkey no configurado: rate limit y caché en modo local")
+        return
+    if await ping_valkey():
+        logger.info(
+            "Valkey disponible — prefijo=%s, entorno=%s",
+            settings.redis_prefix,
+            settings.environment,
+        )
+    elif settings.redis_required:
+        raise RuntimeError(
+            "Valkey no responde al PING y REDIS_REQUIRED=true"
+        )
+    else:
+        logger.warning("Valkey configurado pero no responde: se usará el modo local")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     _validate_production_settings()
+    await _init_valkey()
     await create_database_if_not_exists()
     await _validate_database_rls_role()
     if get_settings().auto_create_tables:
@@ -272,6 +304,7 @@ async def lifespan(_app: FastAPI):
     await _seed_superuser()
     await _seed_system_bot()
     yield
+    await close_valkey()
     await engine.dispose()
 
 
@@ -282,9 +315,6 @@ app = FastAPI(
     title=settings.project_name,
     lifespan=lifespan,
 )
-
-app.state.limiter = limiter
-app.add_exception_handler(429, _rate_limit_exceeded_handler)
 
 
 @app.exception_handler(TenantContextRequired)
@@ -380,14 +410,24 @@ async def csrf_middleware(request: Request, call_next):
 async def _tenant_is_active(tenant_id: int) -> bool:
     from sqlalchemy import select
 
+    from app.core.cache import get_or_set
+    from app.core.settings import get_settings
+    from app.core.valkey import build_key
     from app.models.tenant import Tenant
 
-    async with AsyncSessionLocal() as session:
-        result = await session.execute(
-            select(Tenant.is_active).where(Tenant.id == tenant_id).limit(1)
-        )
-        value = result.scalar_one_or_none()
-        return bool(value)
+    async def load() -> dict:
+        async with AsyncSessionLocal() as session:
+            result = await session.execute(
+                select(Tenant.is_active).where(Tenant.id == tenant_id).limit(1)
+            )
+            return {"active": bool(result.scalar_one_or_none())}
+
+    data = await get_or_set(
+        build_key("cache", "tenant", "active", tenant_id),
+        get_settings().cache_ttl_tenant_active,
+        load,
+    )
+    return bool(data.get("active")) if isinstance(data, dict) else False
 
 
 async def _resolve_tenant_from_token(request: Request) -> int | None:
@@ -424,9 +464,17 @@ async def _resolve_tenant_from_token(request: Request) -> int | None:
 
 
 async def _resolve_tenant_from_host(request: Request) -> int | None:
-    """Resuelve el tenant por subdominio `{slug}.{ROOT_DOMAIN}` o dominio custom."""
+    """Resuelve el tenant por subdominio `{slug}.{ROOT_DOMAIN}` o dominio custom.
+
+    El resultado (incluidos los hosts desconocidos) se cachea para no consultar
+    la base de datos en cada petición. La caché se invalida al crear o
+    actualizar tenants.
+    """
     from sqlalchemy import or_, select
 
+    from app.core.cache import get_or_set
+    from app.core.settings import get_settings
+    from app.core.valkey import build_key
     from app.models.tenant import Tenant
 
     settings = get_settings()
@@ -434,24 +482,35 @@ async def _resolve_tenant_from_host(request: Request) -> int | None:
     if not host or not settings.root_domain:
         return None
 
-    async with AsyncSessionLocal() as session:
-        result = await session.execute(
-            select(Tenant.id).where(
-                or_(Tenant.slug == host, Tenant.domain == host)
-            ).limit(1)
-        )
-        tenant_id = result.scalar_one_or_none()
-        if tenant_id is not None:
-            return int(tenant_id)
-        if host.endswith("." + settings.root_domain) and len(host) > len(settings.root_domain):
-            slug = host[: -(len(settings.root_domain) + 1)]
-            if slug:
-                result = await session.execute(
-                    select(Tenant.id).where(Tenant.slug == slug).limit(1)
-                )
-                tenant_id = result.scalar_one_or_none()
-                return int(tenant_id) if tenant_id is not None else None
-    return None
+    async def lookup() -> dict:
+        async with AsyncSessionLocal() as session:
+            result = await session.execute(
+                select(Tenant.id).where(
+                    or_(Tenant.slug == host, Tenant.domain == host)
+                ).limit(1)
+            )
+            tenant_id = result.scalar_one_or_none()
+            if tenant_id is not None:
+                return {"tenant_id": int(tenant_id)}
+            suffix = "." + settings.root_domain
+            if host.endswith(suffix) and len(host) > len(suffix):
+                slug = host[: -len(suffix)]
+                if slug:
+                    result = await session.execute(
+                        select(Tenant.id).where(Tenant.slug == slug).limit(1)
+                    )
+                    tenant_id = result.scalar_one_or_none()
+                    if tenant_id is not None:
+                        return {"tenant_id": int(tenant_id)}
+        return {"tenant_id": None}
+
+    data = await get_or_set(
+        build_key("cache", "tenant", "host", host),
+        settings.cache_ttl_tenant,
+        lookup,
+    )
+    tenant_id = data.get("tenant_id") if isinstance(data, dict) else None
+    return int(tenant_id) if tenant_id is not None else None
 
 
 @app.middleware("http")

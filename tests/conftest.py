@@ -17,6 +17,9 @@ os.environ["DEBUG"] = "false"
 os.environ["PROJECT_NAME"] = "Certify"
 os.environ["LOKI_URL"] = ""
 os.environ["LOG_FORMAT"] = "text"
+# Valkey desactivado en pruebas: la suite nunca toca el servicio compartido.
+os.environ["REDIS_URL"] = ""
+os.environ["REDIS_PREFIX"] = "formativa-test"
 # Evita enviar eventos de prueba a Sentry durante la suite.
 os.environ["SENTRY_DSN"] = ""
 os.environ["TURNSTILE_SECRET_KEY"] = ""
@@ -38,10 +41,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import pytest  # noqa: E402
 from sqlalchemy import delete as sql_delete  # noqa: E402
 from sqlalchemy import select  # noqa: E402
+from sqlalchemy.dialects.postgresql import JSONB  # noqa: E402
+from sqlalchemy.ext.compiler import compiles  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
 
+
+@compiles(JSONB, "sqlite")
+def _compile_jsonb_sqlite(element, compiler, **kw):  # noqa: ANN001, ARG001
+    """La suite usa SQLite; JSONB se crea como JSON para poder partir de cero."""
+    return "JSON"
+
+
 from app.core.database import AsyncSessionLocal, Base, engine  # noqa: E402
-from app.core.rate_limit import limiter  # noqa: E402
+from app.core.rate_limit import reset_all as reset_rate_limits  # noqa: E402
 from app.core.security import get_password_hash  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models.tenant import Tenant  # noqa: E402
@@ -58,7 +70,7 @@ DEFAULT_SLUG = os.environ["DEFAULT_TENANT_SLUG"]
 @pytest.fixture(autouse=True)
 def _reset_rate_limits():
     """Evita que los límites de un test afecten al siguiente."""
-    limiter.reset()
+    reset_rate_limits()
 
 
 async def _default_tenant_id() -> int:

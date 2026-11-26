@@ -5,11 +5,17 @@ from typing import Annotated
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 
+from app.core.auth_cache import (
+    consent_from_row,
+    get_cached_identity,
+    set_cached_identity,
+)
 from app.core.settings import get_settings
 from app.core.database import AsyncSessionLocal
 from app.core.legal import EULA_DOCUMENT, EULA_VERSION
 from app.core.security import decode_token
 from app.core.tenant import unscoped_ctx
+from app.core.token_guard import is_token_revoked
 from app.models.user import User
 from app.repositories.user_consent_repository import user_consent_repository
 from app.repositories.user_repository import user_repository
@@ -50,10 +56,13 @@ async def get_optional_token_from_request(request: Request) -> str | None:
     return request.cookies.get("access_token")
 
 
-def _decode_user_id(token: str) -> int:
+async def get_current_user(
+    request: Request,
+    token: Annotated[str, Depends(get_token_from_request)],
+) -> User:
     try:
         payload = decode_token(token)
-        return int(payload.get("sub"))
+        uid = int(payload.get("sub"))
     except (ValueError, TypeError, KeyError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -61,26 +70,34 @@ def _decode_user_id(token: str) -> int:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    if await is_token_revoked(payload):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Sesión cerrada o credencial revocada",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
-async def get_current_user(
-    request: Request,
-    token: Annotated[str, Depends(get_token_from_request)],
-) -> User:
-    uid = _decode_user_id(token)
-    # El usuario se carga sin scope de tenant (el id es global) para que el
-    # superuser pueda ejercer en cualquier tenant (impersonación). El bloque
-    # unscoped_ctx restaura el contexto previo al terminar la consulta.
-    consent = None
-    async with AsyncSessionLocal() as session:
-        async with unscoped_ctx():
-            user = await user_repository.get_by_id(session, uid)
-            if user and user.is_active and user.role == "student":
-                consent = await user_consent_repository.get_current(
-                    session,
-                    user_id=user.id,
-                    document=EULA_DOCUMENT,
-                    version=EULA_VERSION,
-                )
+    cached = await get_cached_identity(uid)
+    if cached is not None:
+        user, consent = cached
+    else:
+        consent_row = None
+        # El usuario se carga sin scope de tenant (el id es global) para que el
+        # superuser pueda ejercer en cualquier tenant (impersonación).
+        async with AsyncSessionLocal() as session:
+            async with unscoped_ctx():
+                user = await user_repository.get_by_id(session, uid)
+                if user and user.is_active and user.role == "student":
+                    consent_row = await user_consent_repository.get_current(
+                        session,
+                        user_id=user.id,
+                        document=EULA_DOCUMENT,
+                        version=EULA_VERSION,
+                    )
+        consent = consent_from_row(consent_row)
+        if user is not None and user.is_active:
+            await set_cached_identity(user, consent)
+
     if not user or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -112,9 +129,19 @@ async def get_optional_user(
     if not token:
         return None
     try:
-        uid = _decode_user_id(token)
-    except HTTPException:
+        payload = decode_token(token)
+        uid = int(payload.get("sub"))
+    except (ValueError, TypeError, KeyError):
         return None
+
+    if await is_token_revoked(payload):
+        return None
+
+    cached = await get_cached_identity(uid)
+    if cached is not None:
+        user, _consent = cached
+        return user if user.is_active else None
+
     async with AsyncSessionLocal() as session:
         async with unscoped_ctx():
             user = await user_repository.get_by_id(session, uid)

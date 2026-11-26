@@ -12,6 +12,7 @@ from app.api.v1.dependencies import get_current_user
 from app.core.database import get_db
 from app.core.file_types import is_inline_mime, sniff_mime, validate_upload_content
 from app.core.http_headers import content_disposition
+from app.core.rate_limit import rate_limit
 from app.core.settings import get_settings
 from app.models.enums import UserRole
 from app.models.lesson import Lesson
@@ -133,7 +134,11 @@ async def delete_lesson_file(
     await lesson_file_repository.delete(db, lesson_file)
 
 
-@router.post("/{lesson_id}/files/{file_id}/upload", response_model=LessonFileRead)
+@router.post(
+    "/{lesson_id}/files/{file_id}/upload",
+    response_model=LessonFileRead,
+    dependencies=[Depends(rate_limit("uploads.lesson_file", 20, 60))],
+)
 async def upload_lesson_file(
     lesson_id: int,
     file_id: int,

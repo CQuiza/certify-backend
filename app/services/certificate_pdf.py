@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -124,8 +125,13 @@ class CertificatePdfService:
             validity_years = cert.validity_years
         elif ct.validity_type == "years":
             validity_years = ct.validity_value
-        pdf_bytes, _ = self.generate(
-            student, ct, issued_at, verify_url, settings,
+        pdf_bytes, _ = await asyncio.to_thread(
+            self.generate,
+            student,
+            ct,
+            issued_at,
+            verify_url,
+            settings,
             validity_years=validity_years,
             hours=hours,
         )

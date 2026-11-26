@@ -6,12 +6,19 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth_cache import invalidate_identity
+from app.core.rate_limit import (
+    clear_login_failures,
+    login_blocked,
+    register_login_failure,
+)
 from app.core.security import (
     generate_secure_password,
     get_password_hash,
     validate_password_strength,
     verify_password,
 )
+from app.core.token_guard import revoke_user_tokens
 from app.models.enums import UserRole
 from app.models.user import User
 from app.repositories.user_repository import user_repository
@@ -24,10 +31,29 @@ MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_MINUTES = 15
 
 
+class LoginThrottled(PermissionError):
+    """Demasiados intentos fallidos (rate limit distribuido o bloqueo de cuenta)."""
+
+
 class UserService:
-    async def authenticate(self, db: AsyncSession, email: str, password: str) -> User | None:
+    async def authenticate(
+        self,
+        db: AsyncSession,
+        email: str,
+        password: str,
+        *,
+        ip: str = "",
+    ) -> User | None:
+        normalized = email.strip().lower()
+        if await login_blocked(normalized, ip):
+            logger.warning("Auth bloqueada — email=%s: demasiados intentos", email)
+            raise LoginThrottled(
+                "Demasiados intentos fallidos. Intenta de nuevo en 15 minutos."
+            )
+
         user = await user_repository.get_by_email(db, email)
         if not user:
+            await register_login_failure(normalized, ip)
             logger.warning("Auth fallida — email=%s: usuario no encontrado", email)
             return None
 
@@ -43,9 +69,10 @@ class UserService:
                 f"Cuenta bloqueada por intentos fallidos. "
                 f"Intente de nuevo en {minutes} minuto{'s' if minutes != 1 else ''}."
             )
-            raise PermissionError(msg)
+            raise LoginThrottled(msg)
 
         if not verify_password(password, user.password_hash):
+            await register_login_failure(normalized, ip)
             user.failed_login_attempts += 1
             if user.failed_login_attempts >= MAX_FAILED_ATTEMPTS:
                 user.locked_until = datetime.now(UTC) + timedelta(minutes=LOCKOUT_MINUTES)
@@ -55,6 +82,7 @@ class UserService:
             logger.warning("Auth fallida — email=%s: contraseña incorrecta (intento %s)", email, user.failed_login_attempts)
             return None
 
+        await clear_login_failures(normalized)
         user.failed_login_attempts = 0
         user.locked_until = None
         db.add(user)
@@ -158,6 +186,9 @@ class UserService:
         if "identity_type" in payload and payload["identity_type"] is not None:
             payload["identity_type"] = payload["identity_type"].value
         updated = await user_repository.update(db, user, payload)
+        await invalidate_identity(updated.id)
+        if {"password_hash", "role", "is_active"} & set(payload):
+            await revoke_user_tokens(updated.id)
         logger.info("Usuario actualizado — id=%s, email=%s", updated.id, updated.email)
         return updated
 
@@ -267,6 +298,8 @@ class UserService:
             await db.flush()
             await user_repository.delete(db, user)
             await db.flush()
+            await invalidate_identity(user.id)
+            await revoke_user_tokens(user.id)
             logger.info("Usuario eliminado — id=%s, email=%s", user.id, user.email)
         except IntegrityError as e:
             await db.rollback()

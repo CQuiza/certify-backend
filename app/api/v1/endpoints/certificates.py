@@ -1,6 +1,7 @@
 """Certificados emitidos."""
 
 import asyncio
+import hashlib
 import logging
 from typing import Annotated
 from uuid import UUID
@@ -11,9 +12,11 @@ from minio.error import S3Error
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.dependencies import get_current_user
+from app.core.cache import get_json, set_json
 from app.core.database import get_db, get_db_public
-from app.core.rate_limit import limiter
+from app.core.rate_limit import rate_limit
 from app.core.settings import get_settings
+from app.core.valkey import build_key
 from app.models.enums import CertificateStatus, UserRole
 from app.models.user import User
 from app.repositories.certificate_repository import certificate_repository
@@ -97,8 +100,10 @@ async def list_certificates(
     return CertificateListResponse(items=list(rows), total=total)
 
 
-@router.get("/view/{certificate_uuid}")
-@limiter.limit("30/minute")
+@router.get(
+    "/view/{certificate_uuid}",
+    dependencies=[Depends(rate_limit("certificates.pdf", 30, 60, per_user=False))],
+)
 async def view_certificate_pdf_public(request: Request, certificate_uuid: UUID) -> Response:
     """Sirve el PDF desde MinIO para visualización en el front (público, solo UUID)."""
     logger.info("Solicitando PDF público — uuid=%s", certificate_uuid)
@@ -145,8 +150,10 @@ async def view_certificate_pdf_public(request: Request, certificate_uuid: UUID) 
     )
 
 
-@router.get("/view/{certificate_uuid}/qr")
-@limiter.limit("30/minute")
+@router.get(
+    "/view/{certificate_uuid}/qr",
+    dependencies=[Depends(rate_limit("certificates.qr", 30, 60, per_user=False))],
+)
 async def view_certificate_qr_public(request: Request, certificate_uuid: UUID) -> Response:
     """Sirve el PNG del QR desde MinIO (público)."""
     logger.info("Solicitando QR público — uuid=%s", certificate_uuid)
@@ -497,8 +504,10 @@ async def delete_certificate(
 @router.get(
     "/search-by-identity/{identity_number}",
     response_model=list[PublicCertificateSearchResult],
+    dependencies=[
+        Depends(rate_limit("certificates.search", 5, 60, per_user=False))
+    ],
 )
-@limiter.limit("5/minute")
 async def search_certificates_by_identity(
     request: Request,
     identity_number: str,
@@ -518,8 +527,21 @@ async def search_certificates_by_identity(
             detail="No se encontraron certificados para esta identidad",
         )
 
+    settings = get_settings()
+    identity_hash = hashlib.sha256(identity_number.strip().encode()).hexdigest()[:32]
+    cache_key = build_key("cert", "pub", identity_hash)
+    cached = await get_json(cache_key)
+    if isinstance(cached, dict):
+        if cached.get("found"):
+            return cached.get("items") or []
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No se encontraron certificados para esta identidad",
+        )
+
     user = await user_repository.get_by_identity_number(db, identity_number)
     if not user:
+        await set_json(cache_key, {"found": False}, settings.cache_ttl_negative)
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No se encontraron certificados para esta identidad",
@@ -555,14 +577,24 @@ async def search_certificates_by_identity(
         for certificate, course_title, certificate_type_name in rows
     ]
     if not certificates:
+        await set_json(cache_key, {"found": False}, settings.cache_ttl_negative)
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No se encontraron certificados para esta identidad",
         )
-    return [
+    result = [
         PublicCertificateSearchResult(
             user_name=user.name,
             identity_number=user.identity_number,
             certificates=certificates,
         )
     ]
+    await set_json(
+        cache_key,
+        {
+            "found": True,
+            "items": [item.model_dump(mode="json") for item in result],
+        },
+        settings.cache_ttl_public,
+    )
+    return result

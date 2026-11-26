@@ -119,6 +119,18 @@ Ciclo de vida completo (`app/services/certificate_lifecycle.py`):
 ### Monitoreo
 - `system_logs` (api/worker/frontend) con `request_id` correlacionable; `GET /monitoring/logs` (superusuario) e ingestión desde el frontend.
 
+### Valkey / Redis (rate limiting, caché y sesiones)
+Servicio compartido con otros proyectos; todas las claves usan el prefijo `REDIS_PREFIX` (por defecto `formativa`) y el entorno.
+
+- **Rate limiting distribuido** (`app/core/rate_limit.py`): ventana fija con Lua, por usuario autenticado o IP real (con `TRUSTED_PROXIES`), headers `Retry-After` / `X-RateLimit-*`. Sustituye el contador en memoria de slowapi, por lo que los límites se respetan entre réplicas.
+- **Bloqueo de login**: contadores por cuenta e IP (15 min) en Valkey; `locked_until` en BD sigue siendo la fuente persistente.
+- **Revocación de tokens**: logout invalida el `jti` del access token; cambios de contraseña/rol/desactivación fijan un corte por usuario (TTL = vida del access token).
+- **Caché con invalidación** (`app/core/cache.py`): usuario+consentimiento EULA, resolución de tenant por host, branding/configuración, catálogo público, dashboard, reportes, logs y verificación pública de certificados.
+- **Locks distribuidos** (`app/core/locks.py`): emisión de certificados, *single flight* de caché y tareas críticas.
+- **Turnstile de un solo uso**: el token se marca en Valkey para impedir replay.
+
+Sin `REDIS_URL` la aplicación funciona en modo local (memoria/sin caché), útil para desarrollo y pruebas. En producción se recomienda `REDIS_REQUIRED=true` y `GET /health/ready` como *readiness probe*.
+
 ## Superficie de la API
 
 Todos los routers se montan bajo `/api/v1` (`app/api/v1/router.py`). Resumen:
@@ -142,13 +154,13 @@ Todos los routers se montan bajo `/api/v1` (`app/api/v1/router.py`). Resumen:
 | Monitoreo | `/monitoring` | logs (GET/POST) |
 | Administración | `/admin/tenants` | tenants, impersonación |
 | Auditoría | `/certificate-audit`, `/user-audit`, `/worker-audit`, `/email-audit` | listados |
-| Salud | — | `/health`, `/health/workers` |
+| Salud | — | `/health`, `/health/live`, `/health/ready`, `/health/workers` |
 
 ## Requisitos e instalación
 
 - **Python 3.11+** (la imagen Docker usa 3.12; el código usa `datetime.UTC`).
 - **PostgreSQL** (los tests usan SQLite).
-- **MinIO** (S3-compatible), **RabbitMQ** (workers).
+- **MinIO** (S3-compatible), **RabbitMQ** (workers), **Valkey/Redis** (rate limiting, caché y locks).
 - `uv` (recomendado) o `pip`.
 
 ```bash
@@ -201,7 +213,8 @@ Se resuelven con Pydantic `BaseSettings` (`app/core/settings.py`, `env_file=".en
 - **Pagos**: `MERCADOPAGO_ACCESS_TOKEN/PUBLIC_KEY/WEBHOOK_SECRET`, `PAYMENTS_ENABLED`, `PAYMENTS_CURRENCY`, `PLATFORM_COMMISSION_PERCENT/FIXED`.
 - **Runtime/observabilidad**: `ENVIRONMENT`, `DEBUG`, `LOG_FORMAT` (`text`|`json`), `LOKI_URL`, `LOG_SOURCE`.
 - **CORS/hosts**: `CORS_ORIGINS`, `ALLOWED_HOSTS`, `API_V1_PREFIX`.
-- **Uploads/workers**: `TASK_MAX_UPLOAD_SIZE_MB`, `LESSON_FILE_MAX_UPLOAD_SIZE_MB`, `CHECK_EXPIRED_INTERVAL_HOURS`, `RABBITMQ_URL`.
+- **Uploads/workers**: `TASK_MAX_UPLOAD_SIZE_MB`, `LESSON_FILE_MAX_UPLOAD_SIZE_MB`, `CHECK_EXPIRED_INTERVAL_HOURS`, `RABBITMQ_URL`, `RABBITMQ_REQUIRED`.
+- **Valkey**: `REDIS_URL` (vacío = modo local), `REDIS_PREFIX` (`formativa`), `REDIS_REQUIRED`, `REDIS_MAX_CONNECTIONS`, `REDIS_SOCKET_TIMEOUT`, `TRUSTED_PROXIES` y los `CACHE_TTL_*`.
 
 > El panel `/configuration` permite gestionar marca, SMTP, plantillas, pagos y plantilla de certificado **por organización** (solo superusuario), sin tocar el `.env`.
 
@@ -324,7 +337,9 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-La suite usa **SQLite** (`tests/conftest.py` fija `DATABASE_URL=sqlite+aiosqlite:///./test_certify.db`, `AUTO_CREATE_TABLES=true`, MinIO deshabilitado). Cubre cifrado de secretos, plantillas, servicios de configuración, RBAC, multitenancy, pagos, ciclo de renovación, reportes y validación de evaluaciones (14 archivos de test).
+La suite usa **SQLite** (`tests/conftest.py` fija `DATABASE_URL=sqlite+aiosqlite:///./test_certify.db`, `AUTO_CREATE_TABLES=true`, MinIO y Valkey deshabilitados). Cubre cifrado de secretos, plantillas, servicios de configuración, RBAC, multitenancy, pagos, ciclo de renovación, reportes, rate limiting y caché.
+
+> Para probar Valkey real: `TEST_REDIS_URL='redis://:PASSWORD@127.0.0.1:6379/0' pytest tests/test_valkey_integration.py` (usa prefijo `formativa-test`).
 
 > Nota: como la BD de tests es un archivo (`test_certify.db`), borra `test_certify.db*` si necesitas una corrida limpia.
 

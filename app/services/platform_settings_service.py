@@ -14,8 +14,10 @@ from io import BytesIO
 from PIL import Image
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.cache import delete_prefix, get_or_set
 from app.core.crypto import decrypt_secret, encrypt_secret, password_is_set
 from app.core.settings import get_settings
+from app.core.valkey import build_key
 from app.models.platform_settings import (
     DEFAULT_DASHBOARD_MESSAGE,
     PlatformSettings,
@@ -88,14 +90,24 @@ class PlatformSettingsService:
             return tenant_id
         return await resolve_default_tenant_id(db)
 
+    def _cache_prefix(self, tenant_id: int) -> str:
+        return build_key("cache", tenant_id, "cfg")
+
+    async def invalidate_cache(self, tenant_id: int | None = None, db: AsyncSession | None = None) -> None:
+        """Invalida branding/configuración cacheada del tenant."""
+        if tenant_id is None:
+            if db is None:
+                return
+            tenant_id = await self._current_tenant_id(db)
+        await delete_prefix(self._cache_prefix(tenant_id))
+
     async def get_or_create(self, db: AsyncSession) -> PlatformSettings:
         tenant_id = await self._current_tenant_id(db)
         return await platform_settings_repository.get_or_create(db, tenant_id)
 
     # ── branding / organización ───────────────────────────────
 
-    async def get_branding(self, db: AsyncSession) -> dict:
-        row = await self.get_or_create(db)
+    def _branding_payload(self, row: PlatformSettings) -> dict:
         settings = get_settings()
         app_name = settings.project_name
         organization = row.organization_name or app_name
@@ -115,17 +127,39 @@ class PlatformSettingsService:
             "contact_email": row.contact_email,
         }
 
+    async def get_branding(self, db: AsyncSession) -> dict:
+        tenant_id = await self._current_tenant_id(db)
+
+        async def load() -> dict:
+            row = await self.get_or_create(db)
+            return self._branding_payload(row)
+
+        return await get_or_set(
+            build_key("cache", tenant_id, "cfg", "branding"),
+            get_settings().cache_ttl_settings,
+            load,
+        )
+
     async def get_public_branding(self, db: AsyncSession) -> dict:
         """Datos públicos de la organización (sin auth): nombre, contactos y si tiene logo."""
-        row = await self.get_or_create(db)
-        settings = get_settings()
-        minio_ready = bool(settings.minio_access_key and settings.minio_secret_key)
-        return {
-            "organization_name": row.organization_name,
-            "has_custom_logo": bool(row.branding_logo_object_key and minio_ready),
-            "contact_phone": row.contact_phone,
-            "contact_email": row.contact_email,
-        }
+        tenant_id = await self._current_tenant_id(db)
+
+        async def load() -> dict:
+            row = await self.get_or_create(db)
+            settings = get_settings()
+            minio_ready = bool(settings.minio_access_key and settings.minio_secret_key)
+            return {
+                "organization_name": row.organization_name,
+                "has_custom_logo": bool(row.branding_logo_object_key and minio_ready),
+                "contact_phone": row.contact_phone,
+                "contact_email": row.contact_email,
+            }
+
+        return await get_or_set(
+            build_key("cache", tenant_id, "cfg", "public"),
+            get_settings().cache_ttl_settings,
+            load,
+        )
 
     async def save_organization(
         self,
@@ -149,6 +183,7 @@ class PlatformSettingsService:
         if logo_surface in _LOGO_SURFACES:
             fields["branding_logo_surface"] = logo_surface
         await platform_settings_repository.update(db, row, fields)
+        await self.invalidate_cache(row.tenant_id)
         logger.info("Configuración de organización actualizada — by=%s", updated_by)
         return await self.get_branding(db)
 
@@ -201,6 +236,7 @@ class PlatformSettingsService:
             fields["smtp_password_encrypted"] = encrypt_secret(smtp_password)
 
         await platform_settings_repository.update(db, row, fields)
+        await self.invalidate_cache(row.tenant_id)
         logger.info("Configuración SMTP actualizada — by=%s", updated_by)
         return await self.get_email_settings(db)
 
@@ -268,6 +304,7 @@ class PlatformSettingsService:
             },
         )
         logger.info("Configuración de pagos actualizada — by=%s", updated_by)
+        await self.invalidate_cache(row.tenant_id)
         return await self.get_payments_settings(db)
 
     async def list_email_templates(self, db: AsyncSession) -> list[dict]:
@@ -317,6 +354,7 @@ class PlatformSettingsService:
             updated_by=updated_by,
         )
         logger.info("Plantilla '%s' actualizada — by=%s", kind, updated_by)
+        await self.invalidate_cache(row.tenant_id)
         return await self.get_email_template(db, kind)
 
     async def restore_email_template(
@@ -327,6 +365,7 @@ class PlatformSettingsService:
         row = await self.get_or_create(db)
         await email_template_repository.delete_by_kind(db, row.id, kind)
         logger.info("Plantilla '%s' restaurada a default — by=%s", kind, updated_by)
+        await self.invalidate_cache(row.tenant_id)
         return await self.get_email_template(db, kind)
 
     # ── contexto de envío (una sola sesión) ───────────────────
@@ -412,6 +451,7 @@ class PlatformSettingsService:
             },
         )
         logger.info("Logo de marca actualizado — by=%s", updated_by)
+        await self.invalidate_cache(row.tenant_id)
 
     async def save_dark_logo(
         self, db: AsyncSession, data: bytes, *, updated_by: int | None = None
@@ -441,6 +481,7 @@ class PlatformSettingsService:
             db, row, {"branding_logo_dark_object_key": key, "updated_by": updated_by}
         )
         logger.info("Logo oscuro de marca actualizado — by=%s", updated_by)
+        await self.invalidate_cache(row.tenant_id)
 
     async def remove_logo(self, db: AsyncSession, *, updated_by: int | None = None) -> None:
         from app.utils.minio_client import get_minio_client
@@ -464,6 +505,7 @@ class PlatformSettingsService:
             {"branding_logo_object_key": None, "updated_by": updated_by},
         )
         logger.info("Logo de marca restaurado a default — by=%s", updated_by)
+        await self.invalidate_cache(row.tenant_id)
 
     async def remove_dark_logo(self, db: AsyncSession, *, updated_by: int | None = None) -> None:
         """Elimina el logo para superficies oscuras."""
@@ -488,6 +530,7 @@ class PlatformSettingsService:
             {"branding_logo_dark_object_key": None, "updated_by": updated_by},
         )
         logger.info("Logo oscuro eliminado — by=%s", updated_by)
+        await self.invalidate_cache(row.tenant_id)
 
 
 platform_settings_service = PlatformSettingsService()

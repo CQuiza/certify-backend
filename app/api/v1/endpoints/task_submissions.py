@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.dependencies import get_current_user
 from app.core.database import get_db
+from app.core.rate_limit import rate_limit
 from app.core.settings import get_settings
 from app.models.course import CourseEnrollment
 from app.models.lesson import Lesson
@@ -96,6 +97,7 @@ def _sanitize_filename(identity_number: str, task_title: str) -> str:
     "/tasks/{task_id}/submit",
     response_model=TaskSubmissionRead,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit("uploads.task_submission", 20, 60))],
 )
 async def submit_task(
     task_id: int,

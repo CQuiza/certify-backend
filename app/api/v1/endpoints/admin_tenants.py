@@ -8,8 +8,12 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.dependencies import get_current_user
+from app.core.auth_cache import invalidate_identity
+from app.core.cache import delete_prefix
 from app.core.database import get_db_unscoped
 from app.core.settings import get_settings
+from app.core.token_guard import revoke_user_tokens
+from app.core.valkey import build_key
 from app.models.user import User
 from app.repositories.tenant_repository import tenant_repository
 from app.schemas.tenant import (
@@ -32,6 +36,11 @@ from app.services.tenant_service import tenant_service
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin/tenants", tags=["admin", "tenants"])
+
+
+async def _invalidate_tenant_cache() -> None:
+    """Invalida la resolución de tenant por host/slug y el estado activo."""
+    await delete_prefix(build_key("cache", "tenant"))
 
 
 def _require_superuser(current: User) -> None:
@@ -78,6 +87,7 @@ async def create_tenant(
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
     counts = await tenant_service._counts(db, tenant.id)  # noqa: SLF001
+    await _invalidate_tenant_cache()
     await security_audit_service.record(
         db,
         actor=current,
@@ -115,6 +125,7 @@ async def update_tenant_status(
     tenant = await tenant_service.update_status(
         db, tenant_id, is_active=body.is_active, by=current.id
     )
+    await _invalidate_tenant_cache()
     await security_audit_service.record(
         db,
         actor=current,
@@ -168,6 +179,8 @@ async def reset_tenant_admin_password(
     await refresh_session_service.revoke_all_for_user(
         db, admin.id, reason="admin_password_reset"
     )
+    await invalidate_identity(admin.id)
+    await revoke_user_tokens(admin.id)
     await security_audit_service.record(
         db,
         actor=current,

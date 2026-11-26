@@ -70,15 +70,21 @@ def init_sentry(service: str = "api") -> None:
 
         integrations.append(CeleryIntegration())
 
-    sentry_sdk.init(
-        dsn=settings.sentry_dsn,
-        environment=settings.sentry_environment or settings.environment,
-        release=settings.sentry_release or None,
-        traces_sample_rate=settings.sentry_traces_sample_rate,
-        send_default_pii=False,
-        max_request_body_size="never",
-        integrations=integrations,
-        before_send=_scrub,
-        before_send_transaction=_scrub,
-    )
+    try:
+        sentry_sdk.init(
+            dsn=settings.sentry_dsn,
+            environment=settings.sentry_environment or settings.environment,
+            release=settings.sentry_release or None,
+            traces_sample_rate=settings.sentry_traces_sample_rate,
+            send_default_pii=False,
+            max_request_body_size="never",
+            integrations=integrations,
+            before_send=_scrub,
+            before_send_transaction=_scrub,
+        )
+    except Exception:
+        # La telemetría nunca debe impedir que arranque la API o el worker.
+        logger.exception("No se pudo inicializar Sentry; se continúa sin telemetría")
+        return
+
     logger.info("Sentry inicializado — service=%s", service)

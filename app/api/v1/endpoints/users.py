@@ -10,7 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.dependencies import get_current_user
 from app.core.database import get_db
-from app.core.rate_limit import limiter
+from app.core.auth_cache import invalidate_identity
+from app.core.security import get_password_hash, validate_password_strength, verify_password
+from app.core.token_guard import revoke_user_tokens
 from app.models.enums import UserRole
 from app.models.user import User
 from app.repositories.user_repository import user_repository
@@ -28,7 +30,6 @@ from app.services.access import is_super_or_admin
 from app.services import refresh_session_service, security_audit_service
 from app.services.certificate_lifecycle import certificate_lifecycle
 from app.services.user_service import user_service
-from app.core.security import get_password_hash, validate_password_strength, verify_password
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -200,6 +201,8 @@ async def change_password(
     await refresh_session_service.revoke_all_for_user(
         db, user.id, reason="password_changed"
     )
+    await invalidate_identity(user.id)
+    await revoke_user_tokens(user.id)
     logger.info("Password cambiada exitosamente — id=%s", user.id)
     return {"message": "Contraseña actualizada correctamente"}
 

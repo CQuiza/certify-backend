@@ -14,6 +14,7 @@ import logging
 from datetime import UTC, datetime
 
 import httpx
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import set_rls_context
@@ -25,6 +26,30 @@ from app.models.payment_webhook_event import PaymentWebhookEvent
 logger = logging.getLogger(__name__)
 
 _MP_API = "https://api.mercadopago.com"
+
+
+async def _record_webhook_event(
+    db: AsyncSession, *, payment_id: str, order_id: int | None
+) -> None:
+    """Registra el evento de webhook sin abortar la transacción si ya existe.
+
+    La restricción única sobre ``payment_id`` protege contra webhooks
+    concurrentes; el savepoint evita que un duplicado invalide el resto del
+    trabajo (inscripción, certificado pendiente, correo).
+    """
+    try:
+        async with db.begin_nested():
+            db.add(
+                PaymentWebhookEvent(
+                    payment_id=payment_id,
+                    order_id=order_id,
+                    status="approved",
+                    processed_at=datetime.now(UTC),
+                )
+            )
+            await db.flush()
+    except IntegrityError:
+        logger.info("Evento de webhook duplicado ignorado — payment=%s", payment_id)
 
 
 class PaymentsDisabledError(RuntimeError):
@@ -295,15 +320,9 @@ async def process_payment(db: AsyncSession, payment: dict) -> CourseOrder | None
             if existing is not None:
                 return order
             if order.status == "approved":
-                db.add(
-                    PaymentWebhookEvent(
-                        payment_id=payment_id,
-                        order_id=order.id,
-                        status="approved",
-                        processed_at=datetime.now(UTC),
-                    )
+                await _record_webhook_event(
+                    db, payment_id=payment_id, order_id=order.id
                 )
-                await db.flush()
                 return order
 
     async with tenant_ctx(order.tenant_id):
@@ -410,14 +429,7 @@ async def process_payment(db: AsyncSession, payment: dict) -> CourseOrder | None
                     tenant_id=order.tenant_id,
                 )
             logger.info("Pedido aprobado — order=%s", order.order_no)
-            db.add(
-                PaymentWebhookEvent(
-                    payment_id=payment_id,
-                    order_id=order.id,
-                    status="approved",
-                    processed_at=datetime.now(UTC),
-                )
-            )
+            await _record_webhook_event(db, payment_id=payment_id, order_id=order.id)
         elif status in ("cancelled", "rejected"):
             order.status = "cancelled" if status == "cancelled" else "failed"
             logger.info("Pedido %s — %s", order.order_no, order.status)

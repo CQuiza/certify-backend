@@ -1,6 +1,7 @@
 """Cursos."""
 
 import asyncio
+import hashlib
 import logging
 from io import BytesIO
 from typing import Annotated
@@ -13,8 +14,12 @@ from PIL import Image
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.dependencies import get_current_user, get_optional_user
+from app.core.cache import delete_prefix, get_or_set
 from app.core.database import get_db, get_db_public
+from app.core.rate_limit import rate_limit
 from app.core.settings import get_settings
+from app.core.tenant import current_tenant_id
+from app.core.valkey import build_key
 from app.models.course import Course
 from app.models.enums import UserRole
 from app.models.user import User
@@ -27,6 +32,11 @@ from app.utils.minio_client import get_minio_client
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/courses", tags=["courses"])
+
+
+async def _invalidate_catalog() -> None:
+    """Invalida el catálogo público del tenant tras una mutación de cursos."""
+    await delete_prefix(build_key("cache", current_tenant_id() or "-", "catalog"))
 
 _MAX_COURSE_IMAGE_BYTES = 5 * 1024 * 1024
 _COURSE_IMAGE_MAX_WIDTH = 1200
@@ -53,10 +63,30 @@ async def list_courses(
     search: Annotated[str | None, Query()] = None,
     catalog: Annotated[bool, Query()] = False,
 ) -> list:
+    if optional_user is None:
+        # Catálogo anónimo: el caso más caliente. Se cachea por tenant y filtros.
+        settings = get_settings()
+        search_hash = hashlib.sha256((search or "").strip().lower().encode()).hexdigest()[:16]
+        key = build_key(
+            "cache", current_tenant_id() or "-", "catalog",
+            int(catalog), skip, limit, search_hash,
+        )
+
+        async def load() -> list:
+            rows = await course_service.list_for_actor(
+                db, actor=None, skip=skip, limit=limit, search=search, catalog=catalog
+            )
+            return [
+                CoursePublicRead.model_validate(row).model_dump(mode="json")
+                for row in rows
+            ]
+
+        return await get_or_set(key, settings.cache_ttl_catalog, load)
+
     rows = await course_service.list_for_actor(
         db, actor=optional_user, skip=skip, limit=limit, search=search, catalog=catalog
     )
-    if optional_user and is_super_or_admin(optional_user):
+    if is_super_or_admin(optional_user):
         return [CourseRead.model_validate(r).model_dump() for r in rows]
     return [CoursePublicRead.model_validate(r).model_dump() for r in rows]
 
@@ -83,7 +113,7 @@ async def create_course(
 ) -> object:
     if current.role == UserRole.teacher.value:
         # El teacher crea el curso y queda como su docente.
-        return await course_repository.create(
+        created = await course_repository.create(
             db,
             title=body.title,
             description=body.description,
@@ -94,19 +124,22 @@ async def create_course(
             renewal_price=body.renewal_price,
             is_for_sale=body.is_for_sale,
         )
-    if not is_super_or_admin(current):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo administradores o docentes")
-    return await course_repository.create(
-        db,
-        title=body.title,
-        description=body.description,
-        certificate_type_id=body.certificate_type_id,
-        teacher_id=body.teacher_id,
-        status=body.status.value,
-        price=body.price,
-        renewal_price=body.renewal_price,
-        is_for_sale=body.is_for_sale,
-    )
+    else:
+        if not is_super_or_admin(current):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo administradores o docentes")
+        created = await course_repository.create(
+            db,
+            title=body.title,
+            description=body.description,
+            certificate_type_id=body.certificate_type_id,
+            teacher_id=body.teacher_id,
+            status=body.status.value,
+            price=body.price,
+            renewal_price=body.renewal_price,
+            is_for_sale=body.is_for_sale,
+        )
+    await _invalidate_catalog()
+    return created
 
 
 @router.patch("/{course_id}", response_model=CourseRead)
@@ -127,7 +160,9 @@ async def update_course(
     payload = body.model_dump(exclude_unset=True)
     if "status" in payload and payload["status"] is not None:
         payload["status"] = payload["status"].value
-    return await course_repository.update(db, c, payload)
+    updated = await course_repository.update(db, c, payload)
+    await _invalidate_catalog()
+    return updated
 
 
 @router.delete("/{course_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -145,12 +180,17 @@ async def delete_course(
     elif not is_super_or_admin(current):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solo administradores")
     await course_repository.delete(db, c)
+    await _invalidate_catalog()
 
 
 # ── Imagen descriptiva del curso ─────────────────────────────────────────────
 
 
-@router.post("/{course_id}/image", response_model=CourseRead)
+@router.post(
+    "/{course_id}/image",
+    response_model=CourseRead,
+    dependencies=[Depends(rate_limit("uploads.course_image", 20, 60))],
+)
 async def upload_course_image(
     course_id: int,
     file: UploadFile,
@@ -208,6 +248,7 @@ async def upload_course_image(
         except Exception:
             logger.warning("No se pudo eliminar la imagen anterior del curso %s", course_id)
     logger.info("Imagen de curso actualizada — course_id=%s, by=%s", course_id, current.email)
+    await _invalidate_catalog()
     return updated
 
 
@@ -231,6 +272,7 @@ async def delete_course_image(
         except Exception:
             logger.warning("No se pudo eliminar la imagen del curso %s", course_id)
     await course_repository.update(db, c, {"image_object_key": None})
+    await _invalidate_catalog()
     return {"detail": "Imagen eliminada"}
 
 

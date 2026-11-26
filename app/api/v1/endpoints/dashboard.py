@@ -7,7 +7,11 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.dependencies import get_current_user
+from app.core.cache import get_or_set
 from app.core.database import get_db
+from app.core.settings import get_settings
+from app.core.tenant import current_tenant_id
+from app.core.valkey import build_key
 from app.models.enums import UserRole
 from app.models.user import User
 from app.repositories.dashboard_repository import dashboard_repository
@@ -41,7 +45,19 @@ async def get_dashboard_stats(
 ) -> DashboardStatsResponse:
     require_teacher_or_staff(current)
     logger.info("Solicitando stats del dashboard — by=%s", current.email)
-    return await dashboard_repository.get_stats(db)
+    settings = get_settings()
+    tenant = current_tenant_id() or current.tenant_id
+
+    async def load() -> dict:
+        stats = await dashboard_repository.get_stats(db)
+        return stats.model_dump(mode="json")
+
+    data = await get_or_set(
+        build_key("cache", tenant, "dashboard", "stats"),
+        settings.cache_ttl_stats,
+        load,
+    )
+    return DashboardStatsResponse(**data)
 
 
 @router.get("/admins", response_model=list[AdminRead])

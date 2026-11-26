@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.cache import delete_prefix
+from app.core.locks import DistributedLock
 from app.core.settings import get_settings
+from app.core.valkey import build_key
 from app.models.certificate import Certificate
 from app.models.certificate_audit import CertificateAudit
 from app.models.enums import CertificateAuditAction, CertificateStatus, UserRole
@@ -28,6 +32,11 @@ from app.services.tenant_service import tenant_service
 from app.utils.helpers import student_display_name
 
 logger = logging.getLogger(__name__)
+
+
+async def invalidate_public_certificate_cache() -> None:
+    """Invalida la verificación pública cacheada (búsquedas por identidad)."""
+    await delete_prefix(build_key("cert", "pub"))
 
 
 async def reset_course_progress(db: AsyncSession, *, user_id: int, course_id: int) -> None:
@@ -170,12 +179,18 @@ class CertificateLifecycleService:
         await db.refresh(cert)
 
         verify_url = f"{base}{api}/certificates/view/{uid}"
-        pdf_bytes, qr_bytes = self._pdf.generate(
-            student, ct, issued_at, verify_url, settings,
+        pdf_bytes, qr_bytes = await asyncio.to_thread(
+            self._pdf.generate,
+            student,
+            ct,
+            issued_at,
+            verify_url,
+            settings,
             validity_years=validity_years,
             hours=hours,
         )
         await self._storage.upload_certificate_files(uid, pdf_bytes, qr_bytes)
+        await invalidate_public_certificate_cache()
 
         db.add(
             CertificateAudit(
@@ -231,6 +246,7 @@ class CertificateLifecycleService:
                 raw, settings.certificate_revoked_watermark_text
             )
             await self._storage.upload_pdf(uid, stamped)
+            await invalidate_public_certificate_cache()
             logger.info("Certificado revocado — uid=%s", uid)
         except Exception as exc:
             logger.exception("Error al aplicar marca REVOCADO en pdf — uid=%s", uid)
@@ -265,6 +281,7 @@ class CertificateLifecycleService:
         try:
             pdf_bytes = await self._pdf.regenerate(db, updated)
             await self._storage.upload_pdf(uid, pdf_bytes)
+            await invalidate_public_certificate_cache()
             logger.info("Certificado reactivado — uid=%s", uid)
         except Exception as exc:
             logger.exception("Error al regenerar/restaurar PDF — uid=%s", uid)
@@ -324,6 +341,7 @@ class CertificateLifecycleService:
         uid = str(cert.unique_id)
         pdf_bytes = await self._pdf.regenerate(db, cert)
         await self._storage.upload_pdf(uid, pdf_bytes)
+        await invalidate_public_certificate_cache()
 
         db.add(
             CertificateAudit(
@@ -529,26 +547,49 @@ class CertificateLifecycleService:
     ) -> int:
         """Si el estudiante completó el curso, materializa las solicitudes en
         proceso de ese curso (emisión nueva o renovación). Devuelve cuántas."""
-        pc = await pending_certificate_repository.get_by_user_and_course(db, user_id, course_id)
-        if not pc or pc.status != "in_progress":
+        lock = DistributedLock(
+            build_key("lock", "cert", user_id, course_id), ttl=180, wait=15
+        )
+        if not await lock.acquire():
+            logger.warning(
+                "Emisión de certificado concurrente en curso — user=%s, course=%s",
+                user_id,
+                course_id,
+            )
             return 0
-        if not await self.is_course_completed(db, user_id, course_id):
-            return 0
-
-        if not pc.renewal_of_certificate_id:
-            course = await self._get_course(db, course_id)
-            ct_id = pc.certificate_type_id or (course.certificate_type_id if course else None)
-            if not ct_id:
-                logger.warning("Pending cert sin tipo — user=%s, course=%s", user_id, course_id)
+        try:
+            pc = await pending_certificate_repository.get_by_user_and_course(
+                db, user_id, course_id
+            )
+            if not pc or pc.status != "in_progress":
+                return 0
+            if not await self.is_course_completed(db, user_id, course_id):
                 return 0
 
-        admin = await self._get_system_bot_or_admin(db, pc.created_by)
-        cert = await self.materialize_pending(
-            db, admin=admin, pc=pc, background_tasks=background_tasks
-        )
-        logger.info("Solicitud materializada automáticamente — user=%s, course=%s, cert=%s",
-                    user_id, course_id, cert.id)
-        return 1
+            if not pc.renewal_of_certificate_id:
+                course = await self._get_course(db, course_id)
+                ct_id = pc.certificate_type_id or (
+                    course.certificate_type_id if course else None
+                )
+                if not ct_id:
+                    logger.warning(
+                        "Pending cert sin tipo — user=%s, course=%s", user_id, course_id
+                    )
+                    return 0
+
+            admin = await self._get_system_bot_or_admin(db, pc.created_by)
+            cert = await self.materialize_pending(
+                db, admin=admin, pc=pc, background_tasks=background_tasks
+            )
+            logger.info(
+                "Solicitud materializada automáticamente — user=%s, course=%s, cert=%s",
+                user_id,
+                course_id,
+                cert.id,
+            )
+            return 1
+        finally:
+            await lock.release()
 
     async def issue_pending_for_user(
         self,
@@ -608,6 +649,7 @@ class CertificateLifecycleService:
         logger.info("Actualizando campos certificado — uid=%s, fields=%s, admin=%s",
                      str(cert.unique_id), set(fields), admin.email)
         updated = await certificate_repository.update(db, cert, fields)
+        await invalidate_public_certificate_cache()
         logger.info("Campos actualizados — uid=%s", str(updated.unique_id))
         return updated
 
@@ -637,6 +679,7 @@ class CertificateLifecycleService:
         )
         await db.flush()
         await certificate_repository.delete(db, cert)
+        await invalidate_public_certificate_cache()
         logger.info("Certificado eliminado — uid=%s", uid)
 
 

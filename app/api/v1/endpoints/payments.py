@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.dependencies import get_current_user
 from app.core.database import get_db, get_db_unscoped
-from app.core.rate_limit import limiter
+from app.core.rate_limit import rate_limit
 from app.core.settings import get_settings
 from app.models.certificate import Certificate
 from app.models.course import Course
@@ -46,7 +46,11 @@ def _new_order_no() -> str:
     return f"ORD{int(time.time())}{uuid.uuid4().hex[:6].upper()}"
 
 
-@router.post("/checkout", response_model=CheckoutResponse)
+@router.post(
+    "/checkout",
+    response_model=CheckoutResponse,
+    dependencies=[Depends(rate_limit("payments.checkout", 10, 60))],
+)
 async def checkout(
     body: CheckoutRequest,
     db: Annotated[AsyncSession, Depends(get_db)],
@@ -120,7 +124,11 @@ async def checkout(
     return CheckoutResponse(order_id=order.id, init_point=init_point)
 
 
-@router.post("/renew/{certificate_id}", response_model=CheckoutResponse)
+@router.post(
+    "/renew/{certificate_id}",
+    response_model=CheckoutResponse,
+    dependencies=[Depends(rate_limit("payments.renew", 10, 60))],
+)
 async def renew_checkout(
     certificate_id: int,
     db: Annotated[AsyncSession, Depends(get_db)],
@@ -245,8 +253,10 @@ async def get_order(
     )
 
 
-@router.post("/webhook")
-@limiter.limit("60/minute")
+@router.post(
+    "/webhook",
+    dependencies=[Depends(rate_limit("payments.webhook", 60, 60, per_user=False))],
+)
 async def payment_webhook(
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db_unscoped)],

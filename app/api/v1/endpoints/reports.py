@@ -2,6 +2,7 @@
 
 import csv
 import io
+import json
 import logging
 from typing import Annotated
 
@@ -10,7 +11,11 @@ from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.dependencies import get_current_user
+from app.core.cache import get_or_set
 from app.core.database import get_db
+from app.core.settings import get_settings
+from app.core.tenant import current_tenant_id
+from app.core.valkey import build_key
 from app.models.user import User
 from app.services.report_service import REPORTS, catalog, chart_for, parse_range
 
@@ -61,7 +66,25 @@ async def run_report(
     if start is not None and end is not None and start > end:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="La fecha inicial no puede ser mayor que la final")
 
-    rows = await meta["fn"](db, start, end, limit)
+    settings = get_settings()
+    tenant = current_tenant_id() or current.tenant_id
+    cache_key = build_key(
+        "cache",
+        tenant,
+        "report",
+        report_key,
+        start.isoformat() if start else "-",
+        end.isoformat() if end else "-",
+        limit,
+    )
+
+    async def load() -> list:
+        data = await meta["fn"](db, start, end, limit)
+        # Normaliza datetimes/UUID a texto para que la respuesta sea idéntica
+        # venga de caché o de la base de datos.
+        return json.loads(json.dumps(data, default=str, ensure_ascii=False))
+
+    rows = await get_or_set(cache_key, settings.cache_ttl_report, load)
     columns = meta["columns"]
 
     if format.lower() == "csv":
