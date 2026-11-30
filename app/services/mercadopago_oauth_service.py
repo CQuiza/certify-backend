@@ -10,7 +10,10 @@ Flujo (Split Payments 1:1):
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import logging
+import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode
@@ -53,17 +56,43 @@ def redirect_uri() -> str:
     )
 
 
-def build_state(*, tenant_id: int, user_id: int | None) -> str:
+def build_state(
+    *,
+    tenant_id: int,
+    user_id: int | None,
+    code_verifier: str | None = None,
+    grant_id: int | None = None,
+) -> str:
     settings = get_settings()
     now = datetime.now(UTC)
+    verifier = code_verifier or _generate_code_verifier()
     payload = {
         "purpose": _STATE_PURPOSE,
         "tenant_id": int(tenant_id),
         "sub": str(user_id) if user_id is not None else None,
+        # PKCE: el verifier viaja cifrado (Fernet) dentro del state firmado.
+        "cv": encrypt_secret(verifier),
+        # Si el flujo lo inicia un admin, se ata al grant que lo autorizó.
+        "gid": int(grant_id) if grant_id is not None else None,
         "iat": now,
         "exp": now + timedelta(minutes=_STATE_TTL_MINUTES),
     }
     return jwt.encode(payload, settings.secret_key, algorithm=settings.algorithm)
+
+
+def _generate_code_verifier() -> str:
+    """Verifier PKCE (43–128 chars, charset unreserved)."""
+    return secrets.token_urlsafe(64)
+
+
+def _code_challenge(verifier: str) -> str:
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def code_verifier_from_state(payload: dict[str, Any]) -> str | None:
+    return decrypt_secret(payload.get("cv"))
+
 
 
 def parse_state(state: str | None) -> dict[str, Any]:
@@ -83,19 +112,29 @@ def parse_state(state: str | None) -> dict[str, Any]:
     return payload
 
 
-def authorization_url(*, tenant_id: int, user_id: int | None) -> str:
+def authorization_url(
+    *, tenant_id: int, user_id: int | None, grant_id: int | None = None
+) -> str:
     if not oauth_configured():
         raise MercadoPagoOAuthError(
             "OAuth de Mercado Pago no configurado (MERCADOPAGO_CLIENT_ID/SECRET)"
         )
     settings = get_settings()
+    verifier = _generate_code_verifier()
     params = urlencode(
         {
             "client_id": settings.mercadopago_client_id,
             "response_type": "code",
             "platform_id": "mp",
-            "state": build_state(tenant_id=tenant_id, user_id=user_id),
+            "state": build_state(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                code_verifier=verifier,
+                grant_id=grant_id,
+            ),
             "redirect_uri": redirect_uri(),
+            "code_challenge": _code_challenge(verifier),
+            "code_challenge_method": "S256",
         }
     )
     return f"{settings.mercadopago_auth_base.rstrip('/')}{_AUTH_PATH}?{params}"
@@ -133,12 +172,13 @@ async def _post_token(data: dict[str, str]) -> dict[str, Any]:
     return body
 
 
-async def exchange_code(code: str) -> dict[str, Any]:
+async def exchange_code(code: str, code_verifier: str) -> dict[str, Any]:
     return await _post_token(
         {
             "grant_type": "authorization_code",
             "code": code.strip(),
             "redirect_uri": redirect_uri(),
+            "code_verifier": code_verifier,
         }
     )
 

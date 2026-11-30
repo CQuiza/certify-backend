@@ -42,6 +42,7 @@ from app.schemas.platform_settings import (
     TestEmailRequest,
 )
 from app.services import mercadopago_oauth_service, security_audit_service
+from app.services import config_access_service
 from app.services.email_template_service import get_placeholders
 from app.services.platform_settings_service import platform_settings_service
 from app.services.tenant_service import public_origin
@@ -145,7 +146,7 @@ async def update_organization(
     current: Annotated[User, Depends(get_current_user)],
 ) -> dict:
     """Actualiza nombre de organización y mensaje del dashboard."""
-    _require_superuser(current)
+    await config_access_service.ensure_section_edit(db, current, "organization")
     return await platform_settings_service.save_organization(
         db,
         organization_name=body.organization_name,
@@ -193,13 +194,52 @@ async def update_email_settings(
     )
 
 
+@router.get("/permissions")
+async def get_config_permissions(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    current: Annotated[User, Depends(get_current_user)],
+) -> dict:
+    """Qué secciones puede editar el usuario actual y hasta cuándo."""
+    if current.role not in ("superuser", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sin permiso",
+        )
+    if current.role == "superuser":
+        return {
+            "role": "superuser",
+            "sections": {
+                section: {"editable": True, "expires_at": None}
+                for section in config_access_service.SECTIONS
+            },
+        }
+
+    tenant_id = current_tenant_id()
+    sections: dict = {}
+    for section in config_access_service.SECTIONS:
+        grant = (
+            await config_access_service.active_grant(db, tenant_id, section)
+            if tenant_id is not None
+            else None
+        )
+        sections[section] = {
+            "editable": grant is not None,
+            "expires_at": grant.expires_at if grant else None,
+        }
+    return {"role": "admin", "sections": sections}
+
+
 @router.get("/payments", response_model=PaymentsSettingsRead)
 async def get_payments_settings(
     db: Annotated[AsyncSession, Depends(get_db)],
     current: Annotated[User, Depends(get_current_user)],
 ) -> dict:
     """Configuración de ventas (Mercado Pago marketplace) del tenant."""
-    _require_superuser(current)
+    if current.role not in ("superuser", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sin permiso",
+        )
     return await platform_settings_service.get_payments_settings(db)
 
 
@@ -209,8 +249,8 @@ async def update_payments_settings(
     db: Annotated[AsyncSession, Depends(get_db)],
     current: Annotated[User, Depends(get_current_user)],
 ) -> dict:
-    """Activa la venta del tenant y su ID de vendedor (Marketplace User ID)."""
-    _require_superuser(current)
+    """Activa la venta del tenant."""
+    await config_access_service.ensure_section_edit(db, current, "payments")
     return await platform_settings_service.save_payments_settings(
         db,
         mercadopago_enabled=body.mercadopago_enabled,
@@ -225,7 +265,7 @@ async def start_payments_oauth(
     current: Annotated[User, Depends(get_current_user)],
 ) -> dict:
     """Devuelve la URL de autorización de Mercado Pago para la organización actual."""
-    _require_superuser(current)
+    await config_access_service.ensure_section_edit(db, current, "payments")
     tenant_id = current_tenant_id()
     if tenant_id is None:
         raise HTTPException(
@@ -238,8 +278,14 @@ async def start_payments_oauth(
             status_code=status.HTTP_404_NOT_FOUND, detail="Tenant no encontrado"
         )
     try:
+        grant_id = None
+        if current.role != "superuser":
+            grant = await config_access_service.active_grant(
+                db, tenant_id, "payments"
+            )
+            grant_id = grant.id if grant else None
         url = mercadopago_oauth_service.authorization_url(
-            tenant_id=tenant_id, user_id=current.id
+            tenant_id=tenant_id, user_id=current.id, grant_id=grant_id
         )
     except mercadopago_oauth_service.MercadoPagoOAuthError as exc:
         raise HTTPException(
@@ -283,8 +329,30 @@ async def payments_oauth_callback(
             f"{origin}/configuration?mp=cancelled", status_code=status.HTTP_302_FOUND
         )
 
+    code_verifier = mercadopago_oauth_service.code_verifier_from_state(payload)
+    if not code_verifier:
+        logger.warning(
+            "OAuth callback sin code_verifier PKCE — tenant=%s", tenant_id
+        )
+        return RedirectResponse(
+            f"{origin}/configuration?mp=error", status_code=status.HTTP_302_FOUND
+        )
+
+    grant_id = payload.get("gid")
+    if grant_id is not None:
+        grant = await config_access_service.get_grant(db, tenant_id, int(grant_id))
+        if grant is None or not config_access_service.is_active(grant):
+            logger.warning(
+                "OAuth callback con permiso vencido — tenant=%s grant=%s",
+                tenant_id,
+                grant_id,
+            )
+            return RedirectResponse(
+                f"{origin}/configuration?mp=error", status_code=status.HTTP_302_FOUND
+            )
+
     try:
-        body = await mercadopago_oauth_service.exchange_code(code)
+        body = await mercadopago_oauth_service.exchange_code(code, code_verifier)
     except mercadopago_oauth_service.MercadoPagoOAuthError:
         logger.exception("OAuth callback: falló el intercambio de código — tenant=%s", tenant_id)
         return RedirectResponse(
@@ -326,7 +394,7 @@ async def disconnect_payments_oauth(
     current: Annotated[User, Depends(get_current_user)],
 ) -> dict:
     """Desconecta la cuenta de Mercado Pago de la organización actual."""
-    _require_superuser(current)
+    await config_access_service.ensure_section_edit(db, current, "payments")
     row = await platform_settings_service.get_or_create(db)
     previous_seller = row.mercadopago_seller_user_id
     await mercadopago_oauth_service.disconnect(db, row)
@@ -402,7 +470,7 @@ async def upload_branding_logo(
     current: Annotated[User, Depends(get_current_user)],
 ) -> dict:
     """Sube el logo de la organización (PNG/JPG/WebP). Se normaliza a PNG."""
-    _require_superuser(current)
+    await config_access_service.ensure_section_edit(db, current, "organization")
     png = await _normalize_logo(file)
     try:
         await platform_settings_service.save_logo(db, png, updated_by=current.id)
@@ -418,7 +486,7 @@ async def restore_branding_logo(
     current: Annotated[User, Depends(get_current_user)],
 ) -> dict:
     """Elimina el logo personalizado; se vuelve a la marca por defecto."""
-    _require_superuser(current)
+    await config_access_service.ensure_section_edit(db, current, "organization")
     await platform_settings_service.remove_logo(db, updated_by=current.id)
     return {"detail": "Se restauró la marca por defecto"}
 
@@ -449,7 +517,7 @@ async def upload_dark_branding_logo(
     current: Annotated[User, Depends(get_current_user)],
 ) -> dict:
     """Sube el logo para fondos oscuros (PNG/JPG/WebP). Se normaliza a PNG."""
-    _require_superuser(current)
+    await config_access_service.ensure_section_edit(db, current, "organization")
     png = await _normalize_logo(file)
     try:
         await platform_settings_service.save_dark_logo(db, png, updated_by=current.id)
@@ -465,7 +533,7 @@ async def restore_dark_branding_logo(
     current: Annotated[User, Depends(get_current_user)],
 ) -> dict:
     """Elimina el logo para fondos oscuros."""
-    _require_superuser(current)
+    await config_access_service.ensure_section_edit(db, current, "organization")
     await platform_settings_service.remove_dark_logo(db, updated_by=current.id)
     return {"detail": "Logo para fondos oscuros eliminado"}
 

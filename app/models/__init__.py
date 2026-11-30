@@ -35,6 +35,8 @@ from app.models.refresh_session import RefreshSession
 from app.models.security_audit import SecurityAudit
 from app.models.system_log import SystemLog
 from app.models.tenant import Tenant
+from app.models.tenant_config_grant import TenantConfigGrant
+from app.models.tenant_notification import TenantNotification
 from app.models.tenant_payment import TenantPayment
 from app.models.user import User
 from app.models.user_assessment_attempt import UserAssessmentAnswer, UserAssessmentAttempt
@@ -74,6 +76,8 @@ __all__ = [
     "SecurityAudit",
     "SystemLog",
     "Tenant",
+    "TenantConfigGrant",
+    "TenantNotification",
     "User",
     "UserAssessmentAnswer",
     "UserAssessmentAttempt",

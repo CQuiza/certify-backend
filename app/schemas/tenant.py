@@ -1,5 +1,7 @@
 """Esquemas de tenants."""
 
+from datetime import datetime
+
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.schemas.tenant_payment import TenantBilling
@@ -59,3 +61,24 @@ class AdminPasswordReset(BaseModel):
 class TenantResetResult(BaseModel):
     detail: str
     password: str | None = None
+
+
+class ConfigGrantCreate(BaseModel):
+    section: str = Field(..., max_length=30)
+    hours: int = Field(default=24, ge=1, le=720)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class ConfigGrantRead(BaseModel):
+    id: int
+    tenant_id: int
+    section: str
+    granted_by: int | None = None
+    granted_at: datetime
+    expires_at: datetime | None = None
+    revoked_at: datetime | None = None
+    revoked_by: int | None = None
+    note: str | None = None
+    active: bool = False
+
+    model_config = ConfigDict(from_attributes=True)

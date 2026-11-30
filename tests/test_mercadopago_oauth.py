@@ -50,12 +50,22 @@ async def _connected_settings(tenant_id: int, token: str = "SELLER-TOKEN") -> in
             return row.id
 
 
+def test_pkce_challenge_rfc7636():
+    verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    assert (
+        oauth._code_challenge(verifier)
+        == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    )
+
+
 @pytest.mark.asyncio
 async def test_oauth_state_roundtrip_and_tamper():
     state = oauth.build_state(tenant_id=7, user_id=3)
     payload = oauth.parse_state(state)
     assert payload["tenant_id"] == 7
     assert payload["sub"] == "3"
+    verifier = oauth.code_verifier_from_state(payload)
+    assert verifier and 43 <= len(verifier) <= 128
 
     with pytest.raises(oauth.MercadoPagoOAuthError):
         oauth.parse_state("no-es-un-jwt")
@@ -87,8 +97,9 @@ async def test_oauth_callback_stores_encrypted_tokens(
     settings.mercadopago_client_id = "APP_TEST"
     settings.mercadopago_client_secret = "SECRET_TEST"
 
-    async def fake_exchange(code: str) -> dict:
+    async def fake_exchange(code: str, code_verifier: str) -> dict:
         assert code == "CODE_OK"
+        assert code_verifier and len(code_verifier) >= 43
         return {
             "access_token": "APP_USR-SELLER-TOKEN",
             "refresh_token": "TG-REFRESH",
@@ -106,6 +117,8 @@ async def test_oauth_callback_stores_encrypted_tokens(
         )
         assert start.status_code == 200, start.text
         assert "client_id=APP_TEST" in start.json()["authorization_url"]
+        assert "code_challenge=" in start.json()["authorization_url"]
+        assert "code_challenge_method=S256" in start.json()["authorization_url"]
 
         state = oauth.build_state(tenant_id=acme.id, user_id=1)
         callback = await client.get(

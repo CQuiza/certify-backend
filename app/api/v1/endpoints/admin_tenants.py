@@ -3,7 +3,7 @@
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +18,8 @@ from app.models.user import User
 from app.repositories.tenant_repository import tenant_repository
 from app.schemas.tenant import (
     AdminPasswordReset,
+    ConfigGrantCreate,
+    ConfigGrantRead,
     TenantCreate,
     TenantCreated,
     TenantRead,
@@ -29,9 +31,15 @@ from app.schemas.tenant_payment import (
     TenantPaymentRead,
     TenantPaymentUpdate,
 )
-from app.services import refresh_session_service, security_audit_service
+from app.services import (
+    config_access_service,
+    refresh_session_service,
+    security_audit_service,
+    tenant_notification_service,
+)
 from app.services.tenant_billing_service import tenant_billing_service
 from app.services.tenant_service import tenant_service
+from app.utils.email import send_config_access_email
 
 logger = logging.getLogger(__name__)
 
@@ -436,3 +444,161 @@ async def get_acting_tenant(
     if tenant is None or not tenant.is_active:
         return {"tenant_id": None, "slug": None}
     return {"tenant_id": tenant.id, "slug": tenant.slug}
+
+
+# ── Candados temporales de configuración (soporte) ───────────────────────────
+
+
+def _grant_payload(grant) -> ConfigGrantRead:
+    return ConfigGrantRead.model_validate(grant).model_copy(
+        update={"active": config_access_service.is_active(grant)}
+    )
+
+
+@router.get("/{tenant_id}/config-grants", response_model=list[ConfigGrantRead])
+async def list_config_grants(
+    tenant_id: int,
+    db: Annotated[AsyncSession, Depends(get_db_unscoped)],
+    current: Annotated[User, Depends(get_current_user)],
+) -> list[ConfigGrantRead]:
+    """Historial de ventanas de edición de una organización (solo superuser)."""
+    _require_superuser(current)
+    tenant = await tenant_repository.get_by_id(db, tenant_id)
+    if tenant is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Tenant no encontrado"
+        )
+    grants = await config_access_service.list_grants(db, tenant_id)
+    return [_grant_payload(g) for g in grants]
+
+
+@router.post(
+    "/{tenant_id}/config-grants",
+    response_model=ConfigGrantRead,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_config_grant(
+    tenant_id: int,
+    body: ConfigGrantCreate,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: Annotated[AsyncSession, Depends(get_db_unscoped)],
+    current: Annotated[User, Depends(get_current_user)],
+) -> ConfigGrantRead:
+    """Habilita temporalmente una sección (Organización/Pagos) para el tenant."""
+    _require_superuser(current)
+    tenant = await tenant_repository.get_by_id(db, tenant_id)
+    if tenant is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Tenant no encontrado"
+        )
+    grant = await config_access_service.create_grant(
+        db,
+        tenant_id=tenant_id,
+        section=body.section,
+        granted_by=current.id,
+        hours=body.hours,
+        note=body.note,
+    )
+    label = config_access_service.SECTION_LABELS.get(grant.section, grant.section)
+    expires = grant.expires_at.strftime("%d/%m/%Y %H:%M") if grant.expires_at else None
+    admins = await tenant_notification_service.notify_tenant_admins(
+        db,
+        tenant_id,
+        kind="config_grant_granted",
+        title=f"Edición de {label} habilitada",
+        body=(
+            f"Soporte habilitó la edición de {label} hasta {expires}. "
+            "Después se bloqueará automáticamente."
+        ),
+        link="/configuration",
+    )
+    for admin in admins:
+        background_tasks.add_task(
+            send_config_access_email,
+            email_to=admin.email,
+            organization_name=tenant.name,
+            section_label=label,
+            action="granted",
+            expires_at=expires,
+            note=grant.note,
+            tenant_id=tenant_id,
+        )
+    await security_audit_service.record(
+        db,
+        actor=current,
+        action="config_grant_created",
+        target_tenant_id=tenant_id,
+        target_type="tenant_config",
+        target_id=grant.id,
+        after={
+            "section": grant.section,
+            "expires_at": grant.expires_at.isoformat() if grant.expires_at else None,
+            "hours": body.hours,
+            "note": grant.note,
+        },
+        request=request,
+    )
+    await db.commit()
+    return _grant_payload(grant)
+
+
+@router.delete(
+    "/{tenant_id}/config-grants/{grant_id}", response_model=ConfigGrantRead
+)
+async def revoke_config_grant(
+    tenant_id: int,
+    grant_id: int,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: Annotated[AsyncSession, Depends(get_db_unscoped)],
+    current: Annotated[User, Depends(get_current_user)],
+) -> ConfigGrantRead:
+    """Cierra antes de tiempo una ventana de edición."""
+    _require_superuser(current)
+    tenant = await tenant_repository.get_by_id(db, tenant_id)
+    if tenant is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Tenant no encontrado"
+        )
+    grant = await config_access_service.get_grant(db, tenant_id, grant_id)
+    if grant is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Grant no encontrado"
+        )
+    grant = await config_access_service.revoke_grant(db, grant, current.id)
+    label = config_access_service.SECTION_LABELS.get(grant.section, grant.section)
+    admins = await tenant_notification_service.notify_tenant_admins(
+        db,
+        tenant_id,
+        kind="config_grant_revoked",
+        title=f"Edición de {label} bloqueada",
+        body=(
+            f"Soporte bloqueó la edición de {label}. Si necesitas cambiarla, "
+            "contacta a soporte."
+        ),
+        link="/configuration",
+    )
+    for admin in admins:
+        background_tasks.add_task(
+            send_config_access_email,
+            email_to=admin.email,
+            organization_name=tenant.name,
+            section_label=label,
+            action="revoked",
+            note=grant.note,
+            tenant_id=tenant_id,
+        )
+    await security_audit_service.record(
+        db,
+        actor=current,
+        action="config_grant_revoked",
+        target_tenant_id=tenant_id,
+        target_type="tenant_config",
+        target_id=grant.id,
+        before={"section": grant.section, "expires_at": None},
+        after={"revoked_at": grant.revoked_at.isoformat() if grant.revoked_at else None},
+        request=request,
+    )
+    await db.commit()
+    return _grant_payload(grant)

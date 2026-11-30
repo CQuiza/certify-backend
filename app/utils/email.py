@@ -239,6 +239,73 @@ async def send_test_email(email_to: str) -> None:
         raise
 
 
+async def send_config_access_email(
+    *,
+    email_to: str,
+    organization_name: str,
+    section_label: str,
+    action: str,
+    expires_at: str | None = None,
+    note: str | None = None,
+    tenant_id: int | None = None,
+) -> None:
+    """Avisa a los administradores cuando soporte abre/cierra un candado."""
+    async def _load_ctx():
+        async with AsyncSessionLocal() as session:
+            return await platform_settings_service.get_email_context(session)
+
+    try:
+        if tenant_id is not None:
+            async with tenant_ctx(tenant_id):
+                ctx = await _load_ctx()
+        else:
+            ctx = await _load_ctx()
+
+        if ctx is None:
+            logger.warning("SMTP no configurado; no se envió aviso de configuración")
+            return
+        conf = build_connection_config(ctx.cfg)
+        if conf is None:
+            logger.warning("SMTP incompleto; no se envió aviso de configuración")
+            return
+
+        org = organization_name or ctx.organization_name or ctx.app_name
+        granted = action == "granted"
+        title = f"{section_label} {'habilitada' if granted else 'bloqueada'} — {org}"
+        details = (
+            f"<p>La edición de <strong>{section_label}</strong> quedó "
+            f"{'habilitada' if granted else 'bloqueada'} para "
+            f"<strong>{org}</strong>.</p>"
+        )
+        if granted and expires_at:
+            details += (
+                f"<p>Estará disponible hasta <strong>{expires_at}</strong>; "
+                "después se bloquea automáticamente.</p>"
+            )
+        if note:
+            details += f"<p>Nota de soporte: {note}</p>"
+        if not granted:
+            details += "<p>Si necesitas editarla de nuevo, contacta a soporte.</p>"
+
+        body = (
+            "<html><body style='font-family: Arial, sans-serif; padding: 20px;'>"
+            + ctx.logo_html
+            + f"<h2>{title}</h2>{details}"
+            + "</body></html>"
+        )
+        message = MessageSchema(
+            subject=title,
+            recipients=[email_to],
+            body=body,
+            subtype="html",
+            attachments=inline_logo_attachments(ctx.logo_bytes),
+        )
+        await FastMail(conf).send_message(message)
+        logger.info("Aviso de configuración enviado a %s", email_to)
+    except Exception:
+        logger.exception("Error enviando aviso de configuración a %s", email_to)
+
+
 # ── Wrappers con auditoría para BackgroundTasks ──────────────
 
 from app.models.email_audit import EmailAudit
