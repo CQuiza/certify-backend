@@ -1,5 +1,7 @@
 """Esquemas de configuración personalizable de la plataforma."""
 
+from datetime import datetime
+
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.models.enums import EmailTemplateKind
@@ -101,6 +103,12 @@ class TestEmailRequest(BaseModel):
 class PaymentsSettingsRead(BaseModel):
     mercadopago_enabled: bool
     mercadopago_marketplace_user_id: str | None
+    is_default_tenant: bool = False
+    connected: bool = False
+    seller_user_id: str | None = None
+    seller_token_expires_at: datetime | None = None
+    live_mode: bool | None = None
+    oauth_configured: bool = False
     commission_percent: float = 0.0
     commission_fixed: str = "0"
     currency: str = "COP"

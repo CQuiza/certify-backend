@@ -272,11 +272,23 @@ class PlatformSettingsService:
     # ── ventas / Mercado Pago (marketplace split) ────────────
 
     async def get_payments_settings(self, db: AsyncSession) -> dict:
+        from app.repositories.tenant_repository import tenant_repository
+        from app.services import mercadopago_oauth_service
+
         row = await self.get_or_create(db)
         settings = get_settings()
+        tenant = await tenant_repository.get_by_id(db, row.tenant_id)
         return {
             "mercadopago_enabled": bool(row.mercadopago_enabled),
             "mercadopago_marketplace_user_id": row.mercadopago_marketplace_user_id,
+            "is_default_tenant": bool(
+                tenant and tenant.slug == settings.default_tenant_slug
+            ),
+            "connected": bool(row.mercadopago_oauth_connected),
+            "seller_user_id": row.mercadopago_seller_user_id,
+            "seller_token_expires_at": row.mercadopago_seller_token_expires_at,
+            "live_mode": row.mercadopago_oauth_live_mode,
+            "oauth_configured": mercadopago_oauth_service.oauth_configured(),
             "commission_percent": settings.platform_commission_percent,
             "commission_fixed": settings.platform_commission_fixed,
             "currency": settings.payments_currency,
@@ -291,15 +303,12 @@ class PlatformSettingsService:
         updated_by: int | None = None,
     ) -> dict:
         row = await self.get_or_create(db)
+        # El ID de vendedor lo gestiona OAuth; no se sobrescribe desde el formulario.
         await platform_settings_repository.update(
             db,
             row,
             {
                 "mercadopago_enabled": bool(mercadopago_enabled),
-                "mercadopago_marketplace_user_id": (
-                    mercadopago_marketplace_user_id or ""
-                ).strip()
-                or None,
                 "updated_by": updated_by,
             },
         )

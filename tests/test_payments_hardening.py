@@ -100,7 +100,7 @@ async def test_webhook_rejects_amount_mismatch(
     order_id = await _checkout(client, monkeypatch, student_token, course_id)
     order_no = (await _order_row(order_id)).order_no
 
-    async def fake_get_payment(payment_id: str):
+    async def fake_get_payment(payment_id: str, token: str | None = None):
         return {
             "id": payment_id,
             "status": "approved",
@@ -126,7 +126,7 @@ async def test_webhook_rejects_currency_mismatch(
     order_id = await _checkout(client, monkeypatch, student_token, course_id)
     order_no = (await _order_row(order_id)).order_no
 
-    async def fake_get_payment(payment_id: str):
+    async def fake_get_payment(payment_id: str, token: str | None = None):
         return {
             "id": payment_id,
             "status": "approved",
@@ -152,7 +152,7 @@ async def test_webhook_approves_when_amount_matches(
     order_id = await _checkout(client, monkeypatch, student_token, course_id)
     order_no = (await _order_row(order_id)).order_no
 
-    async def fake_get_payment(payment_id: str):
+    async def fake_get_payment(payment_id: str, token: str | None = None):
         return {
             "id": payment_id,
             "status": "approved",
@@ -179,7 +179,7 @@ async def test_checkout_blocks_course_already_owned(
     order_id = await _checkout(client, monkeypatch, student_token, course_id)
     order_no = (await _order_row(order_id)).order_no
 
-    async def fake_get_payment(payment_id: str):
+    async def fake_get_payment(payment_id: str, token: str | None = None):
         return {
             "id": payment_id,
             "status": "approved",
@@ -250,7 +250,7 @@ async def test_webhook_accepts_valid_signature(
         ),
     )
 
-    async def fake_get_payment(pid: str):
+    async def fake_get_payment(pid: str, token: str | None = None):
         return {
             "id": pid,
             "status": "approved",
@@ -284,7 +284,7 @@ async def test_webhook_marks_order_refunded_without_downgrading(
     order_id = await _checkout(client, monkeypatch, student_token, course_id)
     order_no = (await _order_row(order_id)).order_no
 
-    async def fake_get_payment(payment_id: str):
+    async def fake_get_payment(payment_id: str, token: str | None = None):
         status = "approved" if payment_id == "PAY_BUY" else "refunded"
         return {
             "id": payment_id,
@@ -328,7 +328,7 @@ async def test_webhook_accepts_id_in_query(
     order_id = await _checkout(client, monkeypatch, student_token, course_id)
     order_no = (await _order_row(order_id)).order_no
 
-    async def fake_get_payment(payment_id: str):
+    async def fake_get_payment(payment_id: str, token: str | None = None):
         return {
             "id": payment_id,
             "status": "approved",
@@ -365,7 +365,7 @@ async def test_reconcile_is_throttled(
 
     calls: list[str] = []
 
-    async def fake_search(external_reference: str):
+    async def fake_search(external_reference: str, token: str | None = None):
         calls.append(external_reference)
         return []
 

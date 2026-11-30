@@ -379,6 +379,7 @@ _CSRF_EXEMPT_PATHS = {
     "/api/v1/auth/logout",
     "/api/v1/payments/webhook",
 }
+_CSRF_EXEMPT_PREFIXES = ("/api/v1/payments/webhook/",)
 
 
 @app.middleware("http")
@@ -391,6 +392,8 @@ async def csrf_middleware(request: Request, call_next):
     if request.method.upper() in _CSRF_SAFE_METHODS:
         return await call_next(request)
     if request.url.path in _CSRF_EXEMPT_PATHS:
+        return await call_next(request)
+    if request.url.path.startswith(_CSRF_EXEMPT_PREFIXES):
         return await call_next(request)
     if request.headers.get("Authorization", "").startswith("Bearer "):
         return await call_next(request)

@@ -12,19 +12,22 @@ from datetime import datetime
 from io import BytesIO
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, status
-from fastapi.responses import Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, status
+from fastapi.responses import RedirectResponse, Response
 from minio.error import S3Error
 from PIL import Image
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.dependencies import get_current_user
-from app.core.database import get_db, get_db_public
+from app.core.database import get_db, get_db_public, get_db_unscoped
 from app.core.http_headers import content_disposition
 from app.core.rate_limit import rate_limit
 from app.core.settings import get_settings
+from app.core.tenant import current_tenant_id
 from app.models.enums import EmailTemplateKind
 from app.models.user import User
+from app.repositories.platform_settings_repository import platform_settings_repository
+from app.repositories.tenant_repository import tenant_repository
 from app.schemas.platform_settings import (
     BrandingRead,
     EmailSettingsRead,
@@ -38,8 +41,10 @@ from app.schemas.platform_settings import (
     PublicBrandingRead,
     TestEmailRequest,
 )
+from app.services import mercadopago_oauth_service, security_audit_service
 from app.services.email_template_service import get_placeholders
 from app.services.platform_settings_service import platform_settings_service
+from app.services.tenant_service import public_origin
 from app.services.certificate_pdf import _resolve_under_app, resolve_certificate_template
 from app.utils.email import send_test_email
 from app.utils.minio_client import get_minio_client
@@ -212,6 +217,132 @@ async def update_payments_settings(
         mercadopago_marketplace_user_id=body.mercadopago_marketplace_user_id,
         updated_by=current.id,
     )
+
+
+@router.get("/payments/oauth/start")
+async def start_payments_oauth(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    current: Annotated[User, Depends(get_current_user)],
+) -> dict:
+    """Devuelve la URL de autorización de Mercado Pago para la organización actual."""
+    _require_superuser(current)
+    tenant_id = current_tenant_id()
+    if tenant_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No hay una organización en contexto",
+        )
+    tenant = await tenant_repository.get_by_id(db, tenant_id)
+    if tenant is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Tenant no encontrado"
+        )
+    try:
+        url = mercadopago_oauth_service.authorization_url(
+            tenant_id=tenant_id, user_id=current.id
+        )
+    except mercadopago_oauth_service.MercadoPagoOAuthError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    return {"authorization_url": url}
+
+
+@router.get("/payments/oauth/callback", include_in_schema=False)
+async def payments_oauth_callback(
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db_unscoped)],
+    code: Annotated[str | None, Query()] = None,
+    state: Annotated[str | None, Query()] = None,
+    error: Annotated[str | None, Query()] = None,
+) -> RedirectResponse:
+    """Callback de OAuth: intercambia el código y guarda el token del vendedor.
+
+    No exige sesión: el ``state`` firmado (10 min) identifica al tenant. El
+    navegador vuelve a la configuración de la organización con el resultado.
+    """
+    settings = get_settings()
+    fallback = settings.base_url.rstrip("/")
+    try:
+        payload = mercadopago_oauth_service.parse_state(state)
+        tenant_id = int(payload["tenant_id"])
+    except (mercadopago_oauth_service.MercadoPagoOAuthError, KeyError, TypeError, ValueError):
+        logger.warning("OAuth callback con estado inválido")
+        return RedirectResponse(
+            f"{fallback}/configuration?mp=error", status_code=status.HTTP_302_FOUND
+        )
+
+    tenant = await tenant_repository.get_by_id(db, tenant_id)
+    origin = (public_origin(tenant) if tenant else fallback).rstrip("/")
+
+    if error or not code:
+        logger.info(
+            "Mercado Pago OAuth cancelado — tenant=%s error=%s", tenant_id, error
+        )
+        return RedirectResponse(
+            f"{origin}/configuration?mp=cancelled", status_code=status.HTTP_302_FOUND
+        )
+
+    try:
+        body = await mercadopago_oauth_service.exchange_code(code)
+    except mercadopago_oauth_service.MercadoPagoOAuthError:
+        logger.exception("OAuth callback: falló el intercambio de código — tenant=%s", tenant_id)
+        return RedirectResponse(
+            f"{origin}/configuration?mp=error", status_code=status.HTTP_302_FOUND
+        )
+
+    row = await platform_settings_repository.get_or_create(db, tenant_id)
+    await mercadopago_oauth_service.store_tokens(db, row, body)
+    await security_audit_service.record(
+        db,
+        actor=None,
+        action="tenant_payment_oauth_connected",
+        target_tenant_id=tenant_id,
+        target_type="tenant",
+        target_id=tenant_id,
+        after={
+            "seller_user_id": row.mercadopago_seller_user_id,
+            "live_mode": row.mercadopago_oauth_live_mode,
+            "by_user_id": payload.get("sub"),
+        },
+        request=request,
+    )
+    await db.commit()
+    await platform_settings_service.invalidate_cache(tenant_id, db=db)
+    logger.info(
+        "OAuth Mercado Pago completado — tenant=%s seller=%s",
+        tenant_id,
+        row.mercadopago_seller_user_id,
+    )
+    return RedirectResponse(
+        f"{origin}/configuration?mp=connected", status_code=status.HTTP_302_FOUND
+    )
+
+
+@router.delete("/payments/oauth", response_model=PaymentsSettingsRead)
+async def disconnect_payments_oauth(
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    current: Annotated[User, Depends(get_current_user)],
+) -> dict:
+    """Desconecta la cuenta de Mercado Pago de la organización actual."""
+    _require_superuser(current)
+    row = await platform_settings_service.get_or_create(db)
+    previous_seller = row.mercadopago_seller_user_id
+    await mercadopago_oauth_service.disconnect(db, row)
+    await security_audit_service.record(
+        db,
+        actor=current,
+        action="tenant_payment_oauth_disconnected",
+        target_tenant_id=row.tenant_id,
+        target_type="tenant",
+        target_id=row.tenant_id,
+        before={"seller_user_id": previous_seller},
+        request=request,
+    )
+    await db.commit()
+    await platform_settings_service.invalidate_cache(row.tenant_id, db=db)
+    return await platform_settings_service.get_payments_settings(db)
 
 
 @router.post(

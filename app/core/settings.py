@@ -197,6 +197,15 @@ class Settings(BaseSettings):
     mercadopago_access_token: str = Field(default="", alias="MERCADOPAGO_ACCESS_TOKEN")
     mercadopago_public_key: str = Field(default="", alias="MERCADOPAGO_PUBLIC_KEY")
     mercadopago_webhook_secret: str = Field(default="", alias="MERCADOPAGO_WEBHOOK_SECRET")
+    # App de marketplace (OAuth por organización).
+    mercadopago_client_id: str = Field(default="", alias="MERCADOPAGO_CLIENT_ID")
+    mercadopago_client_secret: str = Field(default="", alias="MERCADOPAGO_CLIENT_SECRET")
+    mercadopago_auth_base: str = Field(
+        default="https://auth.mercadopago.com.co", alias="MERCADOPAGO_AUTH_BASE"
+    )
+    mercadopago_oauth_redirect_uri: str = Field(
+        default="", alias="MERCADOPAGO_OAUTH_REDIRECT_URI"
+    )
     payments_enabled: bool = Field(default=False, alias="PAYMENTS_ENABLED")
     payments_currency: str = Field(default="COP", alias="PAYMENTS_CURRENCY")
     # Comisión de la plataforma por venta (split automático de Mercado Pago).

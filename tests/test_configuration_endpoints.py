@@ -221,11 +221,13 @@ async def test_payments_settings_superuser_only(client, superuser_token, student
     put = await client.put(
         "/api/v1/configuration/payments",
         headers=headers,
-        json={"mercadopago_enabled": True, "mercadopago_marketplace_user_id": "MP_USER_1"},
+        json={"mercadopago_enabled": True},
     )
     assert put.status_code == 200, put.text
     assert put.json()["mercadopago_enabled"] is True
-    assert put.json()["mercadopago_marketplace_user_id"] == "MP_USER_1"
+    # El ID de vendedor se gestiona con OAuth, no desde el formulario.
+    assert put.json()["connected"] is False
+    assert put.json()["is_default_tenant"] is True
 
 
 @pytest.mark.asyncio

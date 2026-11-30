@@ -47,6 +47,13 @@ class PlatformSettingsRepository:
             "email_from_name",
             "mercadopago_enabled",
             "mercadopago_marketplace_user_id",
+            "mercadopago_seller_user_id",
+            "mercadopago_seller_access_token_encrypted",
+            "mercadopago_seller_refresh_token_encrypted",
+            "mercadopago_seller_token_expires_at",
+            "mercadopago_oauth_connected",
+            "mercadopago_oauth_connected_at",
+            "mercadopago_oauth_live_mode",
             "updated_by",
         }
         for k, v in fields.items():

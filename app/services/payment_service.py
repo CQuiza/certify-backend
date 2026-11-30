@@ -23,6 +23,8 @@ from app.core.settings import get_settings
 from app.core.tenant import tenant_ctx, unscoped_ctx
 from app.models.payment import CourseOrder
 from app.models.payment_webhook_event import PaymentWebhookEvent
+from app.repositories.tenant_repository import tenant_repository
+from app.services import mercadopago_oauth_service
 
 logger = logging.getLogger(__name__)
 
@@ -74,8 +76,27 @@ def _platform_commission(order_total: float) -> float:
     return round(order_total * percent / 100.0, 2) + fixed
 
 
+def _auth_headers(token: str | None = None) -> dict[str, str]:
+    settings = get_settings()
+    return {"Authorization": f"Bearer {token or settings.mercadopago_access_token}"}
+
+
+async def _tenant_access_token(db, tenant_id: int) -> str | None:
+    """Token para cobrar en el tenant: plataforma para ``default``, OAuth si no."""
+    settings = get_settings()
+    tenant = await tenant_repository.get_by_id(db, tenant_id)
+    if tenant is not None and tenant.slug == settings.default_tenant_slug:
+        return settings.mercadopago_access_token
+    return await mercadopago_oauth_service.tenant_access_token(db, tenant_id)
+
+
 async def create_preference(db: AsyncSession, order: CourseOrder, base_url: str, api_prefix: str) -> tuple[str, str]:
-    """Crea la preferencia de Checkout Pro con split de marketplace y devuelve (init_point, external_id)."""
+    """Crea la preferencia de Checkout Pro y devuelve (init_point, preference_id).
+
+    - Tenant ``default``: cobra con el token de la plataforma, sin split.
+    - Cualquier otro: cobra con el token OAuth del vendedor y retiene la comisión
+      de la plataforma con ``marketplace_fee`` (Split Payments 1:1).
+    """
     from sqlalchemy import select
 
     from app.models.payment import CourseOrderItem
@@ -92,6 +113,20 @@ async def create_preference(db: AsyncSession, order: CourseOrder, base_url: str,
         raise TenantPaymentsDisabledError(
             "El pago en línea no está habilitado para esta organización"
         )
+
+    tenant = await tenant_repository.get_by_id(db, order.tenant_id)
+    is_default = bool(tenant and tenant.slug == settings.default_tenant_slug)
+
+    if is_default:
+        access_token = settings.mercadopago_access_token
+    else:
+        access_token = await mercadopago_oauth_service.tenant_access_token(
+            db, order.tenant_id
+        )
+        if not access_token:
+            raise TenantPaymentsDisabledError(
+                "La organización debe conectar Mercado Pago para vender cursos"
+            )
 
     rows = (
         await db.execute(
@@ -112,7 +147,7 @@ async def create_preference(db: AsyncSession, order: CourseOrder, base_url: str,
 
     back = settings.base_url.rstrip("/")
     # Las back_urls deben volver al host del tenant (SPA con su sesión/tenant),
-    # no al host raíz. La notification_url sí puede ser global (agnóstica).
+    # no al host raíz. La notification_url incluye el tenant para resolver su token.
     try:
         from app.services.tenant_service import tenant_service
 
@@ -121,27 +156,38 @@ async def create_preference(db: AsyncSession, order: CourseOrder, base_url: str,
         logger.exception("No se pudo resolver el origen del tenant; usando BASE_URL")
         origin = back
 
-    payload = {
+    brand = (
+        (tenant_settings.organization_name if tenant_settings else None)
+        or (tenant.name if tenant else None)
+        or settings.project_name
+    )
+
+    payload: dict = {
         "items": items,
         "external_reference": order.order_no,
         "auto_return": "approved",
-        "notification_url": f"{back}{api_prefix}/payments/webhook",
+        "notification_url": f"{back}{api_prefix}/payments/webhook/{order.tenant_id}",
         "back_urls": {
             "success": f"{origin}/payments/order/{order.id}?status=success",
             "pending": f"{origin}/payments/order/{order.id}?status=pending",
             "failure": f"{origin}/payments/order/{order.id}?status=failure",
         },
-        "statement_descriptor": settings.project_name[:22],
+        "statement_descriptor": str(brand)[:22],
     }
 
-    # Modo split (SaaS): el tenant recibe la venta y la plataforma retiene su comisión.
-    # Modo directo (single / default): sin marketplace -> todo llega a la cuenta del .env.
-    marketplace_id = tenant_settings.mercadopago_marketplace_user_id
-    if marketplace_id:
-        payload["marketplace"] = marketplace_id
-        payload["application_fee"] = _platform_commission(float(order.total))
+    if not is_default:
+        total = float(order.total)
+        fee = _platform_commission(total)
+        if fee >= total:
+            raise RuntimeError(
+                "La comisión de la plataforma debe ser menor al total del pedido"
+            )
+        if fee > 0:
+            # Checkout Pro: la comisión del marketplace se envía como marketplace_fee.
+            payload["marketplace_fee"] = fee
+
     headers = {
-        "Authorization": f"Bearer {settings.mercadopago_access_token}",
+        **_auth_headers(access_token),
         "Content-Type": "application/json",
     }
     async with httpx.AsyncClient(timeout=20.0) as client:
@@ -150,29 +196,31 @@ async def create_preference(db: AsyncSession, order: CourseOrder, base_url: str,
         logger.error("MP create_preference falló — status=%s body=%s", resp.status_code, resp.text[:300])
         raise RuntimeError(f"Error al crear el pago en Mercado Pago ({resp.status_code})")
     data = resp.json()
-    init_point = data.get("init_point") or data.get("sandbox_init_point")
+    if settings.environment == "production":
+        init_point = data.get("init_point") or data.get("sandbox_init_point")
+    else:
+        init_point = data.get("sandbox_init_point") or data.get("init_point")
     if not init_point:
         raise RuntimeError("Mercado Pago no devolvió init_point")
     return str(init_point), str(data.get("id"))
 
 
-async def get_payment(payment_id: str) -> dict:
-    settings = get_settings()
-    headers = {"Authorization": f"Bearer {settings.mercadopago_access_token}"}
+async def get_payment(payment_id: str, token: str | None = None) -> dict:
     async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.get(f"{_MP_API}/v1/payments/{payment_id}", headers=headers)
+        resp = await client.get(
+            f"{_MP_API}/v1/payments/{payment_id}", headers=_auth_headers(token)
+        )
     if resp.status_code >= 300:
         logger.error("MP get_payment falló — status=%s", resp.status_code)
         raise RuntimeError("Error consultando el pago en Mercado Pago")
     return resp.json()
 
 
-async def get_merchant_order(merchant_order_id: str) -> dict:
-    settings = get_settings()
-    headers = {"Authorization": f"Bearer {settings.mercadopago_access_token}"}
+async def get_merchant_order(merchant_order_id: str, token: str | None = None) -> dict:
     async with httpx.AsyncClient(timeout=20.0) as client:
         resp = await client.get(
-            f"{_MP_API}/v1/merchant_orders/{merchant_order_id}", headers=headers
+            f"{_MP_API}/v1/merchant_orders/{merchant_order_id}",
+            headers=_auth_headers(token),
         )
     if resp.status_code >= 300:
         logger.error("MP get_merchant_order falló — status=%s", resp.status_code)
@@ -181,7 +229,10 @@ async def get_merchant_order(merchant_order_id: str) -> dict:
 
 
 async def resolve_payment_from_notification(
-    data_id: str, topic: str | None = None, action: str | None = None
+    data_id: str,
+    token: str | None = None,
+    topic: str | None = None,
+    action: str | None = None,
 ) -> dict | None:
     """Resuelve el payment id real a partir de la notificación.
 
@@ -194,35 +245,37 @@ async def resolve_payment_from_notification(
         or (action and "merchant_order" in action.lower())
     )
     if is_merchant:
-        merchant_order = await get_merchant_order(data_id)
+        merchant_order = await get_merchant_order(data_id, token)
         payments = merchant_order.get("payments") or []
         real = next((p.get("id") for p in payments if p.get("id")), None)
         if real:
-            return await get_payment(str(real))
+            return await get_payment(str(real), token)
         return None
 
     try:
-        return await get_payment(data_id)
+        return await get_payment(data_id, token)
     except RuntimeError:
         # Puede ser una merchant_order aunque el tema no lo indique.
         try:
-            merchant_order = await get_merchant_order(data_id)
+            merchant_order = await get_merchant_order(data_id, token)
         except RuntimeError:
             return None
         payments = merchant_order.get("payments") or []
         real = next((p.get("id") for p in payments if p.get("id")), None)
         if real:
-            return await get_payment(str(real))
+            return await get_payment(str(real), token)
         return None
 
 
-async def search_payments_by_external_reference(external_reference: str) -> list[dict]:
-    settings = get_settings()
-    headers = {"Authorization": f"Bearer {settings.mercadopago_access_token}"}
+async def search_payments_by_external_reference(
+    external_reference: str, token: str | None = None
+) -> list[dict]:
     params = {"external_reference": external_reference}
     async with httpx.AsyncClient(timeout=20.0) as client:
         resp = await client.get(
-            f"{_MP_API}/v1/payments/search", params=params, headers=headers
+            f"{_MP_API}/v1/payments/search",
+            params=params,
+            headers=_auth_headers(token),
         )
     if resp.status_code >= 300:
         logger.error("MP payments/search falló — status=%s", resp.status_code)
@@ -236,13 +289,21 @@ async def reconcile_order(db: AsyncSession, order: CourseOrder) -> CourseOrder:
         return order
     if not payments_configured():
         return order
+    token = await _tenant_access_token(db, order.tenant_id)
+    if token is None:
+        logger.warning(
+            "Reconciliación sin token — order=%s tenant=%s", order.order_no, order.tenant_id
+        )
+        return order
     try:
-        payments = await search_payments_by_external_reference(order.order_no)
+        payments = await search_payments_by_external_reference(order.order_no, token)
     except RuntimeError:
         return order
     for payment in payments:
         if str(payment.get("status") or "").lower() == "approved":
-            processed = await process_payment(db, payment)
+            processed = await process_payment(
+                db, payment, expected_tenant_id=order.tenant_id
+            )
             if processed is not None:
                 order = processed
             break
@@ -309,7 +370,9 @@ def _payment_matches_order(order: CourseOrder, payment: dict) -> bool:
     return True
 
 
-async def process_payment(db: AsyncSession, payment: dict) -> CourseOrder | None:
+async def process_payment(
+    db: AsyncSession, payment: dict, *, expected_tenant_id: int | None = None
+) -> CourseOrder | None:
     """Marca el pedido según el estado real y materializa la compra si fue aprobado."""
     external_reference = str(payment.get("external_reference") or "")
     status = str(payment.get("status") or "").lower()
@@ -337,6 +400,15 @@ async def process_payment(db: AsyncSession, payment: dict) -> CourseOrder | None
         order = result.scalar_one_or_none()
         if order is None:
             logger.warning("Webhook: pedido %s no encontrado", external_reference)
+            return None
+
+        if expected_tenant_id is not None and order.tenant_id != expected_tenant_id:
+            logger.warning(
+                "Webhook: pedido %s no pertenece al tenant %s (es %s)",
+                external_reference,
+                expected_tenant_id,
+                order.tenant_id,
+            )
             return None
 
         if status == "approved" and not _payment_matches_order(order, payment):

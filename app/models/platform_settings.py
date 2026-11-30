@@ -75,6 +75,20 @@ class PlatformSettings(Base):
         Boolean, default=False, server_default="false"
     )
     mercadopago_marketplace_user_id: Mapped[str | None] = mapped_column(String(50))
+    # OAuth 1:1: la organización autoriza la app y cobra en su cuenta.
+    mercadopago_seller_user_id: Mapped[str | None] = mapped_column(String(50))
+    mercadopago_seller_access_token_encrypted: Mapped[str | None] = mapped_column(Text)
+    mercadopago_seller_refresh_token_encrypted: Mapped[str | None] = mapped_column(Text)
+    mercadopago_seller_token_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    mercadopago_oauth_connected: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false"
+    )
+    mercadopago_oauth_connected_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    mercadopago_oauth_live_mode: Mapped[bool | None] = mapped_column(Boolean)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()

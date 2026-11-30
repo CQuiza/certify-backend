@@ -27,6 +27,7 @@ from app.repositories.enrollment_repository import course_enrollment_repository
 from app.repositories.pending_certificate_repository import pending_certificate_repository
 from app.schemas.payment import CheckoutRequest, CheckoutResponse, OrderItemRead, OrderRead
 from app.services.access import is_super_or_admin
+from app.services import mercadopago_oauth_service
 from app.services.payment_service import (
     PaymentsDisabledError,
     TenantPaymentsDisabledError,
@@ -305,12 +306,32 @@ async def payment_webhook(
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db_unscoped)],
 ):
-    """Notificación de Mercado Pago.
+    """Notificación de Mercado Pago (tenant por defecto / preferencias legacy)."""
+    return await _handle_payment_webhook(request, db, tenant_id=None)
 
-    La firma (x-signature) es consultiva: en modo prueba MP no la firma de forma
-    fiable. La validación real es server-to-server: se consulta el estado del pago
-    con el token de la plataforma y solo se procesa si su external_reference
-    coincide con un pedido existente.
+
+@router.post(
+    "/webhook/{tenant_id}",
+    dependencies=[Depends(rate_limit("payments.webhook", 600, 60, per_user=False))],
+)
+async def payment_webhook_tenant(
+    tenant_id: int,
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db_unscoped)],
+):
+    """Notificación de una organización: se consulta el pago con SU token OAuth."""
+    return await _handle_payment_webhook(request, db, tenant_id=tenant_id)
+
+
+async def _handle_payment_webhook(
+    request: Request, db: AsyncSession, *, tenant_id: int | None
+):
+    """Procesa la notificación de Mercado Pago.
+
+    La firma (x-signature) se valida cuando hay secreto configurado; la
+    validación real es server-to-server: se consulta el estado del pago con el
+    token del tenant y solo se procesa si su external_reference coincide con un
+    pedido de esa organización.
     """
     try:
         raw = await request.body()
@@ -351,8 +372,20 @@ async def payment_webhook(
             content={"status": "invalid_signature"},
         )
 
+    if tenant_id is None:
+        token = get_settings().mercadopago_access_token
+    else:
+        token = await mercadopago_oauth_service.tenant_access_token(db, tenant_id)
+        if not token:
+            logger.warning(
+                "Webhook: la organización %s no tiene Mercado Pago conectado", tenant_id
+            )
+            return {"status": "ignored"}
+
     try:
-        payment = await resolve_payment_from_notification(str(resource_id), topic=topic, action=action)
+        payment = await resolve_payment_from_notification(
+            str(resource_id), token=token, topic=topic, action=action
+        )
     except Exception:
         logger.exception("Webhook: no se pudo resolver el payment — id=%s", resource_id)
         return {"status": "ignored"}
@@ -361,7 +394,7 @@ async def payment_webhook(
         return {"status": "ignored"}
 
     try:
-        await process_payment(db, payment)
+        await process_payment(db, payment, expected_tenant_id=tenant_id)
         await db.commit()
     except Exception as exc:
         logger.exception("Webhook: error procesando payment=%s", payment.get("id"))

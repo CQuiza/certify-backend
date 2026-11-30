@@ -102,7 +102,7 @@ Ciclo de vida completo (`app/services/certificate_lifecycle.py`):
 ### Pagos (Mercado Pago Checkout Pro)
 - `POST /payments/checkout` (compra de cursos) y `POST /payments/renew/{certificate_id}` (renovación; gratis si el precio de renovación es 0).
 - Webhook público + **reconciliación server-to-server** (`GET /payments/orders/{id}`) para aprobar pagos sin depender del webhook.
-- Marketplace split opcional por tenant (comisión de plataforma).
+- **Split 1:1 por organización vía OAuth**: `GET /configuration/payments/oauth/start|callback` conecta la cuenta del vendedor; las preferencias se crean con **su** token y la comisión se retiene con `marketplace_fee`. El webhook es `POST /payments/webhook/{tenant_id}`. El tenant `default` cobra en la cuenta de la plataforma (sin split).
 
 ### Correo
 - `fastapi-mail`; SMTP configurable por tenant en BD (contraseña cifrada con Fernet) con *fallback* al `.env`.
