@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from app.models.course import Course
     from app.models.user import User
 
-ORDER_STATUSES = ("pending", "approved", "failed", "cancelled")
+ORDER_STATUSES = ("pending", "approved", "failed", "cancelled", "refunded")
 
 
 class CourseOrder(TenantScoped, Base):

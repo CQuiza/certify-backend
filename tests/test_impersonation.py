@@ -1,9 +1,13 @@
 """Impersonación del superuser dentro de cualquier tenant ('Ver como')."""
 
+import os
+
 import pytest
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from app.core.database import AsyncSessionLocal
+from app.main import app
 from app.models.tenant import Tenant
 
 
@@ -90,3 +94,78 @@ async def test_admin_cannot_list_acting(client, tenant_b_admin_token):
         "/api/v1/admin/tenants/acting", headers=hdr(tenant_b_admin_token)
     )
     assert resp.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_impersonation_cookie_scopes_requests_without_header(
+    client, superuser_token, tenant_b_credentials
+):
+    """La cookie es el mecanismo real del navegador: debe aplicarse sola.
+
+    Regresión: antes solo se probaba ``X-Acting-Tenant`` y el flujo por cookie
+    podía romperse sin que la suite lo detectara.
+    """
+    acme_id = await _acme_id()
+
+    imp = await client.post(
+        f"/api/v1/admin/tenants/{acme_id}/impersonate", headers=hdr(superuser_token)
+    )
+    assert imp.status_code == 200, imp.text
+    assert client.cookies.get("acting_tenant") == str(acme_id)
+
+    acting = await client.get("/api/v1/admin/tenants/acting", headers=hdr(superuser_token))
+    assert acting.status_code == 200
+    assert acting.json()["slug"] == "acme"
+
+    admins = await client.get("/api/v1/dashboard/admins", headers=hdr(superuser_token))
+    assert admins.status_code == 200, admins.text
+    emails = [a["email"] for a in admins.json()]
+    assert "admin@acme.example" in emails
+
+
+@pytest.mark.asyncio
+async def test_stop_impersonation_clears_cookie(
+    client, superuser_token, tenant_b_credentials
+):
+    acme_id = await _acme_id()
+    await client.post(
+        f"/api/v1/admin/tenants/{acme_id}/impersonate", headers=hdr(superuser_token)
+    )
+    assert client.cookies.get("acting_tenant") == str(acme_id)
+
+    stop = await client.post("/api/v1/admin/tenants/stop", headers=hdr(superuser_token))
+    assert stop.status_code == 200
+
+    acting = await client.get("/api/v1/admin/tenants/acting", headers=hdr(superuser_token))
+    assert acting.status_code == 200
+    assert acting.json() == {"tenant_id": None, "slug": None}
+
+
+@pytest.mark.asyncio
+async def test_superuser_can_login_on_tenant_subdomain(tenant_b_credentials):
+    """El superusuario es global: puede autenticarse desde el subdominio de un tenant.
+
+    Regresión: al redirigir la impersonación al subdominio, el SPA podía quedar
+    en /login y el login del superusuario devolvía 401 porque el lookup estaba
+    scopeado al tenant del host.
+    """
+    acme_id = await _acme_id()
+    root_domain = os.environ["ROOT_DOMAIN"]
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url=f"http://acme.{root_domain}"
+    ) as ac:
+        resp = await ac.post(
+            "/api/v1/auth/token",
+            data={
+                "username": os.environ["SUPERUSER_EMAIL"],
+                "password": os.environ["SUPERUSER_PASSWORD"],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        # Entra al tenant del host en modo impersonación (auditada).
+        assert ac.cookies.get("acting_tenant") == str(acme_id)
+
+        me = await ac.get("/api/v1/auth/me")
+        assert me.status_code == 200, me.text
+        assert me.json()["email"] == os.environ["SUPERUSER_EMAIL"]

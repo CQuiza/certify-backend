@@ -79,6 +79,44 @@ def make_missing_tenant_token():
     return _tenant_var.set(_MISSING)
 
 
+#: Detalle estándar para bloquear a usuarios de una organización desactivada.
+TENANT_INACTIVE_DETAIL = {
+    "code": "tenant_inactive",
+    "message": (
+        "La organización está desactivada. Contacta al administrador de la plataforma."
+    ),
+}
+
+
+async def is_tenant_active(tenant_id: int) -> bool:
+    """True si el tenant existe y está activo (cacheado para no ir a BD siempre).
+
+    La caché se invalida al crear o cambiar el estado de un tenant
+    (``delete_prefix("cache:tenant")``). Sin Valkey se consulta la BD.
+    """
+    from sqlalchemy import select
+
+    from app.core.cache import get_or_set
+    from app.core.database import AsyncSessionLocal
+    from app.core.settings import get_settings
+    from app.core.valkey import build_key
+    from app.models.tenant import Tenant
+
+    async def load() -> dict:
+        async with AsyncSessionLocal() as session:
+            result = await session.execute(
+                select(Tenant.is_active).where(Tenant.id == tenant_id).limit(1)
+            )
+            return {"active": bool(result.scalar_one_or_none())}
+
+    data = await get_or_set(
+        build_key("cache", "tenant", "active", tenant_id),
+        get_settings().cache_ttl_tenant_active,
+        load,
+    )
+    return bool(data.get("active")) if isinstance(data, dict) else False
+
+
 @asynccontextmanager
 async def tenant_ctx(tenant_id: int | None) -> AsyncIterator[None]:
     """Ejecuta un bloque con un tenant explícito (``None`` = unscoped)."""

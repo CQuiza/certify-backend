@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import logging
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 
 import httpx
 from sqlalchemy.exc import IntegrityError
@@ -279,6 +280,35 @@ def verify_webhook_signature(request, data_id: str | None = None) -> bool:
     return hmac.compare_digest(digest, v1)
 
 
+def _payment_matches_order(order: CourseOrder, payment: dict) -> bool:
+    """Verifica que el pago aprobado corresponda al monto y moneda del pedido.
+
+    El estado del pago se consulta server-to-server, pero el monto no debe
+    darse por cierto: si Mercado Pago aprueba un importe distinto (o el pedido
+    fue manipulado) no se puede entregar el curso. Sin ``transaction_amount``
+    no hay forma de verificarlo, así que se rechaza.
+    """
+    raw_amount = payment.get("transaction_amount")
+    if raw_amount is None:
+        return False
+    try:
+        amount = Decimal(str(raw_amount))
+    except (InvalidOperation, ValueError):
+        return False
+
+    try:
+        expected = Decimal(str(order.total))
+    except (InvalidOperation, ValueError):
+        return False
+    if abs(amount - expected) > Decimal("0.01"):
+        return False
+
+    currency = payment.get("currency_id")
+    if currency and str(currency).upper() != str(order.currency).upper():
+        return False
+    return True
+
+
 async def process_payment(db: AsyncSession, payment: dict) -> CourseOrder | None:
     """Marca el pedido según el estado real y materializa la compra si fue aprobado."""
     external_reference = str(payment.get("external_reference") or "")
@@ -308,6 +338,16 @@ async def process_payment(db: AsyncSession, payment: dict) -> CourseOrder | None
         if order is None:
             logger.warning("Webhook: pedido %s no encontrado", external_reference)
             return None
+
+        if status == "approved" and not _payment_matches_order(order, payment):
+            logger.warning(
+                "Webhook: monto/moneda no coincide — order=%s pago=%s amount=%s currency=%s",
+                order.order_no,
+                payment_id,
+                payment.get("transaction_amount"),
+                payment.get("currency_id"),
+            )
+            return order
 
         if status == "approved":
             existing = (
@@ -430,12 +470,41 @@ async def process_payment(db: AsyncSession, payment: dict) -> CourseOrder | None
                 )
             logger.info("Pedido aprobado — order=%s", order.order_no)
             await _record_webhook_event(db, payment_id=payment_id, order_id=order.id)
+        elif status in ("refunded", "charged_back"):
+            # Reembolso/contracargo: el dinero vuelve al cliente. Se marca el
+            # pedido y se deja acceso vigente para revisión manual (revocar
+            # inscripción/certificado es una decisión de negocio).
+            order.status = "refunded"
+            logger.warning(
+                "Pedido %s marcado como reembolsado — payment=%s status=%s",
+                order.order_no,
+                payment_id,
+                status,
+            )
         elif status in ("cancelled", "rejected"):
-            order.status = "cancelled" if status == "cancelled" else "failed"
-            logger.info("Pedido %s — %s", order.order_no, order.status)
+            if order.status == "pending":
+                order.status = "cancelled" if status == "cancelled" else "failed"
+                logger.info("Pedido %s — %s", order.order_no, order.status)
+            else:
+                logger.info(
+                    "Pedido %s ya está %s; se ignora el estado %s",
+                    order.order_no,
+                    order.status,
+                    status,
+                )
         else:
-            order.status = "pending"
-            order.external_id = payment_id
+            # in_process / pending / authorized: nunca degradar un pedido ya
+            # aprobado o reembolsado (MP reenvía notificaciones).
+            if order.status == "pending":
+                order.external_id = payment_id
+                logger.info("Pedido %s en proceso — payment=%s", order.order_no, payment_id)
+            else:
+                logger.info(
+                    "Pedido %s ya está %s; se ignora el estado %s",
+                    order.order_no,
+                    order.status,
+                    status,
+                )
         await db.flush()
         await db.refresh(order)
         return order

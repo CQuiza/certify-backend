@@ -221,6 +221,8 @@ async def test_checkout_and_approval_flow_ignores_bad_signature(client, superuse
             "id": payment_id,
             "status": "approved",
             "external_reference": order_no,
+            "transaction_amount": 50000,
+            "currency_id": "COP",
             "date_approved": "2026-10-13T12:00:00.000-04:00",
         }
 
@@ -269,7 +271,14 @@ async def test_webhook_merchant_order_resolves_payment(client, superuser_token, 
 
     async def fake_get_payment(payment_id: str):
         if payment_id == "PAY_MO":
-            return {"id": "PAY_MO", "status": "approved", "external_reference": "WRONG-REF", "date_approved": None}
+            return {
+                "id": "PAY_MO",
+                "status": "approved",
+                "external_reference": "WRONG-REF",
+                "transaction_amount": 50000,
+                "currency_id": "COP",
+                "date_approved": None,
+            }
         raise RuntimeError("no es un payment")
 
     async def fake_merchant_order(merchant_id: str):
@@ -290,8 +299,20 @@ async def test_webhook_merchant_order_resolves_payment(client, superuser_token, 
 
 @pytest.mark.asyncio
 async def test_get_order_reconciles_pending(client, superuser_token, student_token, monkeypatch):
+    import app.api.v1.endpoints.payments as payments_mod
+
     order_id, course_id = await _make_order(client, superuser_token, student_token, "Curso Reconc", monkeypatch)
 
+    # El throttle es por pedido; aquí se prueba la reconciliación, no el límite.
+    async def _always_claim(_order_id: int) -> bool:
+        return True
+
+    monkeypatch.setattr(payments_mod, "_claim_reconciliation", _always_claim)
+
+    async def empty_search(external_reference: str):
+        return []
+
+    monkeypatch.setattr(ps, "search_payments_by_external_reference", empty_search)
     order_view = await client.get(f"/api/v1/payments/orders/{order_id}", headers=hdr(student_token))
     order_no = order_view.json()["order_no"]
     assert order_view.json()["status"] == "pending"
@@ -302,6 +323,8 @@ async def test_get_order_reconciles_pending(client, superuser_token, student_tok
                 "id": "PAY_REC",
                 "status": "approved",
                 "external_reference": order_no,
+                "transaction_amount": 50000,
+                "currency_id": "COP",
                 "date_approved": "2026-10-13T12:00:00.000-04:00",
             }
         ]
@@ -362,6 +385,8 @@ async def test_process_payment_finds_order_across_tenants(db, tenant_b_credentia
         "id": "PAYXT",
         "status": "approved",
         "external_reference": "ORDXTEN1",
+        "transaction_amount": 1000,
+        "currency_id": "COP",
         "date_approved": "2026-10-13T12:00:00-04:00",
     }
     result = await ps.process_payment(db, payment)

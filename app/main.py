@@ -407,32 +407,10 @@ async def csrf_middleware(request: Request, call_next):
     return await call_next(request)
 
 
-async def _tenant_is_active(tenant_id: int) -> bool:
-    from sqlalchemy import select
-
-    from app.core.cache import get_or_set
-    from app.core.settings import get_settings
-    from app.core.valkey import build_key
-    from app.models.tenant import Tenant
-
-    async def load() -> dict:
-        async with AsyncSessionLocal() as session:
-            result = await session.execute(
-                select(Tenant.is_active).where(Tenant.id == tenant_id).limit(1)
-            )
-            return {"active": bool(result.scalar_one_or_none())}
-
-    data = await get_or_set(
-        build_key("cache", "tenant", "active", tenant_id),
-        get_settings().cache_ttl_tenant_active,
-        load,
-    )
-    return bool(data.get("active")) if isinstance(data, dict) else False
-
-
 async def _resolve_tenant_from_token(request: Request) -> int | None:
     """Resuelve el tenant: cookie `acting_tenant` (superuser) o claim del JWT."""
     from app.core.security import decode_token
+    from app.core.tenant import is_tenant_active
 
     auth = request.headers.get("Authorization", "")
     token = auth[7:].strip() if auth.startswith("Bearer ") else None
@@ -456,7 +434,7 @@ async def _resolve_tenant_from_token(request: Request) -> int | None:
             acting_id = int(acting)
         except (TypeError, ValueError):
             acting_id = None
-        if acting_id is not None and await _tenant_is_active(acting_id):
+        if acting_id is not None and await is_tenant_active(acting_id):
             return acting_id
 
     tid = payload.get("tenant_id")

@@ -247,8 +247,17 @@ class Settings(BaseSettings):
 
     @property
     def cookie_domain(self) -> str | None:
-        """Dominio de cookies (SSO entre subdominios) o None (single-host)."""
-        return self.root_domain or None
+        """Dominio de cookies (SSO entre subdominios) o None (single-host).
+
+        Un dominio de una sola etiqueta (``localhost``, ``testserver``) no es
+        válido para el atributo ``Domain`` de una cookie: el navegador la
+        descarta y la sesión/impersonación falla en silencio. En ese caso se
+        omite el dominio y la cookie queda atada al host.
+        """
+        domain = (self.root_domain or "").strip()
+        if not domain or "." not in domain:
+            return None
+        return domain
 
     def get_database_url(self) -> str:
         """URL de conexión (postgresql://...) construida o explícita."""

@@ -26,14 +26,25 @@ from app.core.security import (
     validate_password_strength,
 )
 from app.core.settings import get_settings
-from app.core.tenant import make_tenant_token, reset_tenant_context
+from app.core.tenant import (
+    TENANT_INACTIVE_DETAIL,
+    current_tenant_id,
+    is_tenant_active,
+    make_tenant_token,
+    reset_tenant_context,
+)
 from app.core.token_guard import deny_token
 from app.models.user import User
 from app.repositories.user_repository import user_repository
 from app.schemas.legal import ConsentAccepted
 from app.schemas.token import Token
 from app.schemas.user import MeResponse
-from app.services import consent_service, refresh_session_service, turnstile_service
+from app.services import (
+    consent_service,
+    refresh_session_service,
+    security_audit_service,
+    turnstile_service,
+)
 from app.services.user_service import LoginThrottled, user_service
 
 router = APIRouter(tags=["auth"])
@@ -97,6 +108,20 @@ def _set_csrf_cookie(response: Response, settings, token: str) -> None:
     )
 
 
+def _set_acting_cookie(response: Response, tenant_id: int, settings) -> None:
+    """Cookie de impersonación (solo se honra para role=superuser)."""
+    response.set_cookie(
+        key="acting_tenant",
+        value=str(tenant_id),
+        httponly=True,
+        secure=settings.environment == "production",
+        samesite="lax",
+        max_age=8 * 3600,
+        path="/api/v1",
+        domain=_cookie_domain(settings),
+    )
+
+
 def _clear_auth_cookies(response: Response, settings) -> None:
     response.delete_cookie(
         key="access_token",
@@ -153,6 +178,12 @@ async def register_student(
     db: Annotated[AsyncSession, Depends(get_db_public)],
 ) -> Token:
     """Registro público de estudiantes (compra autónoma)."""
+    tenant_id = current_tenant_id()
+    if tenant_id is not None and not await is_tenant_active(tenant_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=TENANT_INACTIVE_DETAIL
+        )
+
     if not await turnstile_service.verify_token(body.turnstile_token):
         logger.warning("Registro rechazado: verificación CAPTCHA fallida")
         raise HTTPException(
@@ -253,9 +284,16 @@ async def login(
 
     user: User | None
     ip = client_ip(request)
+    settings = get_settings()
+    # Tenant resuelto por host (subdominio) antes de cualquier cambio de GUC.
+    host_tenant_id = current_tenant_id()
     try:
         user = await user_service.authenticate(
-            db, form.username, form.password, ip=ip
+            db,
+            form.username,
+            form.password,
+            ip=ip,
+            allow_global_superuser=True,
         )
     except LoginThrottled as e:
         await db.rollback()
@@ -279,15 +317,50 @@ async def login(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    if user.role != "superuser" and not await is_tenant_active(user.tenant_id):
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=TENANT_INACTIVE_DETAIL
+        )
+
     access_token = create_access_token(
         subject=user.id, extra_claims={"tenant_id": user.tenant_id, "role": user.role}
     )
     refresh_token, _ = await refresh_session_service.issue(db, user, request=request)
 
-    settings = get_settings()
     _set_access_cookie(response, access_token, settings)
     _set_refresh_cookie(response, refresh_token, settings)
     _set_csrf_cookie(response, settings, generate_csrf_token())
+
+    # Un superusuario que entra por el subdominio de una organización inicia la
+    # impersonación en ese tenant (auditada). Sin esto, el login funcionaría pero
+    # operaría sobre su propio tenant, que es confuso.
+    host = (request.headers.get("host") or "").split(":")[0].strip().lower()
+    root = (settings.root_domain or "").strip().lower()
+    is_tenant_host = bool(root and host.endswith("." + root))
+    if (
+        user.role == "superuser"
+        and is_tenant_host
+        and host_tenant_id is not None
+        and host_tenant_id != user.tenant_id
+    ):
+        _set_acting_cookie(response, host_tenant_id, settings)
+        await security_audit_service.record(
+            db,
+            actor=user,
+            action="impersonation_started",
+            target_tenant_id=host_tenant_id,
+            target_type="tenant",
+            target_id=host_tenant_id,
+            after={"origin": "login", "host": host},
+            request=request,
+        )
+        logger.info(
+            "Superuser %s inició sesión en el tenant %s (%s)",
+            user.email,
+            host_tenant_id,
+            host,
+        )
     return Token(access_token=access_token)
 
 
@@ -356,6 +429,17 @@ async def refresh_access_token(
         resp = JSONResponse(
             status_code=status.HTTP_401_UNAUTHORIZED,
             content={"detail": "Usuario inactivo o inexistente"},
+        )
+        _clear_auth_cookies(resp, settings)
+        return resp
+
+    if user.role != "superuser" and not await is_tenant_active(user.tenant_id):
+        await refresh_session_service.revoke_session(
+            db, session, reason="tenant_inactive"
+        )
+        resp = JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"detail": TENANT_INACTIVE_DETAIL},
         )
         _clear_auth_cookies(resp, settings)
         return resp

@@ -121,11 +121,30 @@ async def update_tenant_status(
     current: Annotated[User, Depends(get_current_user)],
 ):
     _require_superuser(current)
+    settings = get_settings()
     before = await tenant_repository.get_by_id(db, tenant_id)
+    if before is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Tenant no encontrado"
+        )
+    if before.slug == settings.default_tenant_slug and not body.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El tenant por defecto no se puede desactivar",
+        )
     tenant = await tenant_service.update_status(
         db, tenant_id, is_active=body.is_active, by=current.id
     )
     await _invalidate_tenant_cache()
+    revoked = 0
+    if not body.is_active:
+        # Cierra sesiones de refresh y corta la operación del admin del tenant.
+        revoked = await refresh_session_service.revoke_all_for_tenant(
+            db, tenant_id, reason="tenant_inactive"
+        )
+        logger.info(
+            "Tenant %s desactivado — %s sesiones revocadas", tenant_id, revoked
+        )
     await security_audit_service.record(
         db,
         actor=current,
@@ -134,7 +153,7 @@ async def update_tenant_status(
         target_type="tenant",
         target_id=tenant.id,
         before={"is_active": bool(before.is_active) if before else None},
-        after={"is_active": bool(tenant.is_active)},
+        after={"is_active": bool(tenant.is_active), "revoked_sessions": revoked},
         request=request,
     )
     counts = await tenant_service._counts(db, tenant.id)  # noqa: SLF001

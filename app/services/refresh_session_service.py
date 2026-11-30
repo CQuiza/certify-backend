@@ -132,3 +132,18 @@ async def revoke_all_for_user(
         .values(revoked_at=datetime.now(UTC), revoked_reason=reason)
     )
     return result.rowcount or 0
+
+
+async def revoke_all_for_tenant(
+    db: AsyncSession, tenant_id: int, reason: str = "tenant_inactive"
+) -> int:
+    """Cierra todas las sesiones de una organización (p. ej. al desactivarla)."""
+    result = await db.execute(
+        update(RefreshSession)
+        .where(
+            RefreshSession.tenant_id == tenant_id,
+            RefreshSession.revoked_at.is_(None),
+        )
+        .values(revoked_at=datetime.now(UTC), revoked_reason=reason)
+    )
+    return result.rowcount or 0

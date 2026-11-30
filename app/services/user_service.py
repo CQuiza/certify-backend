@@ -36,6 +36,32 @@ class LoginThrottled(PermissionError):
 
 
 class UserService:
+    async def _find_global_superuser(
+        self, db: AsyncSession, email: str
+    ) -> User | None:
+        """Busca un superusuario fuera del scope de tenant.
+
+        El superusuario es global (vive en el tenant ``default``), así que debe
+        poder iniciar sesión desde el subdominio de cualquier organización. La
+        consulta se hace sin filtro ORM y con bypass de RLS; después se deja el
+        GUC de la transacción en el tenant del propio usuario para que el resto
+        de la petición (reset de intentos, refresh session) sea consistente.
+        """
+        from app.core.database import set_rls_context
+        from app.core.tenant import current_tenant_id, unscoped_ctx
+
+        host_tenant_id = current_tenant_id()
+        async with unscoped_ctx():
+            await set_rls_context(db, None)
+            candidate = await user_repository.get_by_email(db, email)
+
+        if candidate is None or candidate.role != UserRole.superuser.value:
+            await set_rls_context(db, host_tenant_id)
+            return None
+
+        await set_rls_context(db, candidate.tenant_id)
+        return candidate
+
     async def authenticate(
         self,
         db: AsyncSession,
@@ -43,6 +69,7 @@ class UserService:
         password: str,
         *,
         ip: str = "",
+        allow_global_superuser: bool = False,
     ) -> User | None:
         normalized = email.strip().lower()
         if await login_blocked(normalized, ip):
@@ -52,6 +79,8 @@ class UserService:
             )
 
         user = await user_repository.get_by_email(db, email)
+        if not user and allow_global_superuser:
+            user = await self._find_global_superuser(db, email)
         if not user:
             await register_login_failure(normalized, ip)
             logger.warning("Auth fallida — email=%s: usuario no encontrado", email)

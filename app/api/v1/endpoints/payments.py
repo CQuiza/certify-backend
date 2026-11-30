@@ -15,6 +15,7 @@ from app.api.v1.dependencies import get_current_user
 from app.core.database import get_db, get_db_unscoped
 from app.core.rate_limit import rate_limit
 from app.core.settings import get_settings
+from app.core.valkey import build_key, get_valkey
 from app.models.certificate import Certificate
 from app.models.course import Course
 from app.models.enums import CourseStatus
@@ -22,6 +23,7 @@ from app.models.payment import CourseOrder, CourseOrderItem
 from app.models.user import User
 from app.repositories.certificate_repository import certificate_repository
 from app.repositories.course_repository import course_repository
+from app.repositories.enrollment_repository import course_enrollment_repository
 from app.repositories.pending_certificate_repository import pending_certificate_repository
 from app.schemas.payment import CheckoutRequest, CheckoutResponse, OrderItemRead, OrderRead
 from app.services.access import is_super_or_admin
@@ -44,6 +46,38 @@ router = APIRouter(prefix="/payments", tags=["payments"])
 
 def _new_order_no() -> str:
     return f"ORD{int(time.time())}{uuid.uuid4().hex[:6].upper()}"
+
+
+#: Ventana mínima entre reconciliaciones de un mismo pedido.
+_RECONCILE_WINDOW_SECONDS = 15
+#: Fallback sin Valkey (desarrollo/tests).
+_reconcile_memory: dict[int, float] = {}
+
+
+async def _claim_reconciliation(order_id: int) -> bool:
+    """Reclama la reconciliación de un pedido para no consultar MP en cada polling."""
+    client = get_valkey()
+    if client is None:
+        now = time.monotonic()
+        if len(_reconcile_memory) > 1000:
+            cutoff = now - _RECONCILE_WINDOW_SECONDS
+            for key, seen_at in list(_reconcile_memory.items()):
+                if seen_at < cutoff:
+                    _reconcile_memory.pop(key, None)
+        last = _reconcile_memory.get(order_id, 0.0)
+        if now - last < _RECONCILE_WINDOW_SECONDS:
+            return False
+        _reconcile_memory[order_id] = now
+        return True
+
+    key = build_key("cache", "reconcile", "order", order_id)
+    try:
+        return bool(
+            await client.set(key, "1", nx=True, ex=_RECONCILE_WINDOW_SECONDS)
+        )
+    except Exception:  # noqa: BLE001 — sin Valkey se reconcilia igual
+        logger.debug("No se pudo reclamar la reconciliación — order=%s", order_id)
+        return True
 
 
 @router.post(
@@ -78,6 +112,11 @@ async def checkout(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"El curso '{course.title}' no está disponible para compra",
+            )
+        if await course_enrollment_repository.get_by_user_course(db, current.id, course.id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Ya tienes acceso al curso '{course.title}'",
             )
 
     settings = get_settings()
@@ -233,7 +272,12 @@ async def get_order(
 
     # Reconciliación: si el pedido está pending, el polling consulta a Mercado Pago
     # por external_reference (sin depender del webhook) y procesa la aprobación.
-    if order.status == "pending" and payments_configured():
+    # Se limita a una consulta cada 15 s por pedido para no agotar la cuota de MP.
+    if (
+        order.status == "pending"
+        and payments_configured()
+        and await _claim_reconciliation(order.id)
+    ):
         try:
             await reconcile_order(db, order)
             await db.commit()
@@ -255,7 +299,7 @@ async def get_order(
 
 @router.post(
     "/webhook",
-    dependencies=[Depends(rate_limit("payments.webhook", 60, 60, per_user=False))],
+    dependencies=[Depends(rate_limit("payments.webhook", 600, 60, per_user=False))],
 )
 async def payment_webhook(
     request: Request,
@@ -287,7 +331,12 @@ async def payment_webhook(
             if isinstance(inner, dict):
                 resource_id = inner.get("id")
             if resource_id is None:
-                resource_id = data.get("data.id") or data.get("id")
+                resource_id = (
+                    data.get("data.id")
+                    or data.get("id")
+                    or request.query_params.get("data.id")
+                    or request.query_params.get("id")
+                )
     except Exception:
         logger.exception("Webhook: error parseando notificación")
         return {"status": "ignored"}

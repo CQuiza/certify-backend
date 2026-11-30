@@ -14,7 +14,12 @@ from app.core.settings import get_settings
 from app.core.database import AsyncSessionLocal
 from app.core.legal import EULA_DOCUMENT, EULA_VERSION
 from app.core.security import decode_token
-from app.core.tenant import unscoped_ctx
+from app.core.tenant import (
+    TENANT_INACTIVE_DETAIL,
+    current_tenant_id,
+    is_tenant_active,
+    unscoped_ctx,
+)
 from app.core.token_guard import is_token_revoked
 from app.models.user import User
 from app.repositories.user_consent_repository import user_consent_repository
@@ -104,6 +109,16 @@ async def get_current_user(
             detail="Usuario inactivo o inexistente",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    # Una organización desactivada no puede operar, aunque el JWT siga vigente.
+    # El superusuario queda exento para poder reactivarla desde la plataforma.
+    tenant_id = current_tenant_id()
+    if user.role != "superuser" and tenant_id is not None:
+        if not await is_tenant_active(tenant_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=TENANT_INACTIVE_DETAIL,
+            )
 
     request.state.eula_pending = False
     request.state.eula_accepted_at = None

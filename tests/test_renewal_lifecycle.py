@@ -217,7 +217,14 @@ async def test_paid_renewal_order_and_approval(client, superuser_token, student_
     # Aprobación (server-to-server)
     result = await ps.process_payment(
         db,
-        {"id": "PAY_R", "status": "approved", "external_reference": order.order_no, "date_approved": "2026-10-13T12:00:00-04:00"},
+        {
+            "id": "PAY_R",
+            "status": "approved",
+            "external_reference": order.order_no,
+            "transaction_amount": 50000,
+            "currency_id": "COP",
+            "date_approved": "2026-10-13T12:00:00-04:00",
+        },
     )
     await db.commit()
     assert result.status == "approved"
